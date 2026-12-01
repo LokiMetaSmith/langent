@@ -273,7 +273,52 @@ class NetworkLogitClient:
             return out
 
         return {}
+def _resolve_model_name(self) -> str:
+        """Auto-discover the first loaded model ID from /v1/models if left at default."""
+        if self.model_name != "local-model":
+            return self.model_name
+        models_url = f"http://{self.host}:{self.port}/v1/models"
+        headers = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            data = body.get("data")
+            if isinstance(data, list) and data and isinstance(data[0], dict) and "id" in data[0]:
+                self.model_name = str(data[0]["id"])
+        except Exception:
+            pass  # Fall back to "local-model" if /v1/models is unavailable
+        return self.model_name
 
+def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
+        """
+        Query the configured host:port for top-K next-token log-probabilities.
+        Returns a mapping of `{token_string: logprob}`.
+        """
+        if not prompt:
+            return {}
+
+        resolved_model = self._resolve_model_name()
+
+        if self.endpoint_path == "/completion":
+            payload = {
+                "model": resolved_model,
+                "prompt": prompt,
+                "n_predict": 1,
+                "temperature": 0.0,
+                "n_probs": self.top_k,
+                "cache_prompt": True,
+            }
+        else:
+            payload = {
+                "model": resolved_model,
+                "prompt": prompt,
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "logprobs": self.top_k,
+            }
 
 class LLMPredictiveModel(BasePredictiveModel):
     """
