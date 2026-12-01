@@ -54,6 +54,8 @@ from simulation import (
     compare_transmission_strategies,
     decode_transmission,
     encode_transmission,
+    get_lorawan_profile,
+    profile_lorawan_transmission,
     run_predictive_simulation,
     run_simulation,
 )
@@ -247,6 +249,7 @@ def run_benchmark(size: int = 1_000_000, pattern_len: int = 16) -> int:
     )
     return 0
 
+
 def _add_framing_args(parser: argparse.ArgumentParser) -> None:
     """Attach MTU packet-size and compact LoRaWAN header flags to subcommands."""
     parser.add_argument(
@@ -262,6 +265,7 @@ def _add_framing_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Use 2-byte compact LoRaWAN header ([flags, seq]) and compress before MTU fragmentation",
     )
+
 
 def _create_model(
     model_name: str,
@@ -431,6 +435,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Optional Hutter parameter footprint in bytes to charge the LLM strategy (default: 0 for pre-deployed endpoint)",
     )
+    amortize_parser.add_argument(
+        "--lora-region",
+        choices=["US915", "EU868"],
+        default=None,
+        help="Optional LoRaWAN regional preset (US915 or EU868) for SX1262 ToA and energy profiling",
+    )
+    amortize_parser.add_argument(
+        "--dr",
+        type=int,
+        default=1,
+        help="LoRaWAN data rate index for --lora-region (default: 1)",
+    )
+    amortize_parser.add_argument(
+        "--tx-power-dbm",
+        type=float,
+        default=20.0,
+        help="SX1262 transmit output power in dBm (default: 20.0)",
+    )
     _add_llm_args(amortize_parser)
     _add_framing_args(amortize_parser)
 
@@ -551,7 +573,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Entropy coder backend: 'arithmetic' or 'rans' (default: arithmetic)",
     )
 
-    
     # xor subcommand
     xor_parser = subparsers.add_parser(
         "xor",
@@ -778,6 +799,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"{m['final_total_cost_bytes']:>10} {m['amortized_bits_per_byte']:>10.4f} "
                 f"{be_raw:>8} {be_zlib:>8}"
             )
+
+        if args.lora_region:
+            profile = get_lorawan_profile(args.lora_region, args.dr)
+            msg_count = max(1, int(report["message_count"]))
+            print(
+                f"\n=== SX1262 Radio Profile ({profile.region} DR{profile.dr}, "
+                f"SF{profile.sf}, BW {profile.bw_hz // 1000} kHz, "
+                f"Tx {args.tx_power_dbm:.1f} dBm, MTU {profile.max_frm_payload} B) ==="
+            )
+            print(
+                f"{'Strategy':<20} {'Pkts/Msg':>9} {'ToA(ms)':>11} {'Energy(mJ)':>12} {'MTU/Dwell':>11}"
+            )
+            for s_name, m in strategies.items():
+                wire_total = int(m["final_wire_bytes"])
+                per_msg_bytes = wire_total // msg_count
+                rem_bytes = wire_total % msg_count
+                pkt_sizes: List[int] = []
+                for i in range(msg_count):
+                    m_bytes = per_msg_bytes + (1 if i < rem_bytes else 0)
+                    full_pkts, tail = divmod(m_bytes, profile.max_frm_payload)
+                    pkt_sizes.extend([profile.max_frm_payload] * full_pkts)
+                    if tail > 0 or full_pkts == 0:
+                        pkt_sizes.append(tail)
+
+                radio_stats = profile_lorawan_transmission(
+                    pkt_sizes,
+                    region=profile.region,
+                    dr=profile.dr,
+                    tx_power_dbm=args.tx_power_dbm,
+                )
+                pkts_per_msg = float(radio_stats["packet_count"]) / msg_count
+                flag_status = (
+                    "WARN"
+                    if (radio_stats["any_mtu_exceeded"] or radio_stats["any_dwell_violation"])
+                    else "OK"
+                )
+                print(
+                    f"{s_name:<20} {pkts_per_msg:>9.2f} "
+                    f"{float(radio_stats['total_time_on_air_ms']):>11.3f} "
+                    f"{float(radio_stats['total_energy_mj']):>12.4f} "
+                    f"{flag_status:>11}"
+                )
         return 0
 
     if args.command == "rabin":
