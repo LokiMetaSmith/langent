@@ -10,6 +10,7 @@ from simulation import (
     EntropyStream,
     OnlineContextModel,
     Token,
+    benchmark_hutter_amortization,
     build_entropy_index,
     compare_transmission_strategies,
     decode_transmission,
@@ -151,6 +152,33 @@ class TestPredictiveSimulation:
         assert legacy["compression_ratio"] >= 1.0
         assert predictive["compression_ratio"] < legacy["compression_ratio"]
 
+    def test_hutter_amortization_breakeven_and_random_limit(self):
+        corpus = (
+            b'{"node":"strat-01","alt_m":24510.4,"temp_c":-54.2,"status":"NOMINAL"}\n' * 12
+        )
+        msg = b'{"node":"strat-01","alt_m":24890.1,"temp_c":-55.0,"status":"NOMINAL"}\n' * 4
+        report = benchmark_hutter_amortization([msg] * 40, prior_corpus=corpus, coder="rans")
+
+        strats = report["strategies"]
+        warm_ngram = strats["ngram_prewarmed"]
+        warm_ctx = strats["context_prewarmed"]
+        raw = strats["raw_framed"]
+
+        # Pre-warmed models pay upfront Hutter footprint on message 1
+        assert warm_ngram["model_footprint_bytes"] > 0
+        assert warm_ctx["model_footprint_bytes"] == 256 * 256 * 2
+        assert warm_ctx["cumulative_total_cost_bytes"][0] > raw["cumulative_total_cost_bytes"][0]
+
+        # Over 40 telemetry messages, pre-warmed NGram breaks even vs raw and beats steady-state
+        assert warm_ngram["break_even_vs_raw"] is not None
+        assert warm_ngram["final_total_cost_bytes"] < raw["final_total_cost_bytes"]
+        assert warm_ngram["amortized_bits_per_byte"] < raw["amortized_bits_per_byte"]
+
+        # Uniform random messages never reach break-even (Shannon limit)
+        rand_msgs = [os.urandom(256) for _ in range(10)]
+        rand_report = benchmark_hutter_amortization(rand_msgs, prior_corpus=corpus, coder="rans")
+        assert rand_report["strategies"]["ngram_prewarmed"]["break_even_vs_raw"] is None
+
 
 class TestStreamingRabinKarp:
     def test_streaming_matches_in_memory(self):
@@ -191,3 +219,16 @@ class TestExtendedCLI:
         captured = capsys.readouterr()
         assert "Rabin-Karp found match at:" in captured.out
 
+    def test_cli_amortize_subcommand(self, tmp_path, capsys):
+        prior = tmp_path / "prior.txt"
+        prior.write_bytes(b'{"node":"strat-01","status":"NOMINAL"}\n' * 10)
+        target = tmp_path / "msg.txt"
+        target.write_bytes(b'{"node":"strat-01","status":"NOMINAL"}\n' * 4)
+
+        ret = main(
+            ["amortize", "-t", str(target), "--prior-file", str(prior), "-n", "10", "--coder", "rans"]
+        )
+        assert ret == 0
+        captured = capsys.readouterr()
+        assert "=== Hutter Total-Cost Amortization Report ===" in captured.out
+        assert "ngram_prewarmed" in captured.out
