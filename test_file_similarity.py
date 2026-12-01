@@ -346,8 +346,14 @@ def build_parser() -> argparse.ArgumentParser:
         "amortize",
         help="Benchmark Hutter total-cost amortization (wire bytes + model footprint) across repeated sessions.",
     )
-    amortize_parser.add_argument(
-        "--target", "-t", required=True, help="Message payload file to transmit repeatedly"
+    amortize_target_group = amortize_parser.add_mutually_exclusive_group(required=True)
+    amortize_target_group.add_argument(
+        "--target", "-t", help="Message payload file to transmit repeatedly"
+    )
+    amortize_target_group.add_argument(
+        "--telemetry-frames",
+        action="store_true",
+        help="Benchmark synthetic 256-byte JSON telemetry frames against zlib_per_message",
     )
     amortize_parser.add_argument(
         "--prior-file",
@@ -648,26 +654,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "amortize":
-        with open(args.target, "rb") as tf:
-            msg = tf.read()
-        prior_bytes = b""
-        if args.prior_file:
-            with open(args.prior_file, "rb") as pf:
-                prior_bytes = pf.read()
+        if args.telemetry_frames:
+            report = benchmark_short_telemetry_frames(
+                num_frames=max(1, args.repeats),
+                min_count=max(2, args.min_count),
+                coder=args.coder,
+            )
+            avg_msg_size = report["total_raw_bytes"] // report["message_count"]
+        else:
+            with open(args.target, "rb") as tf:
+                msg = tf.read()
+            prior_bytes = b""
+            if args.prior_file:
+                with open(args.prior_file, "rb") as pf:
+                    prior_bytes = pf.read()
 
-        messages = [msg] * max(1, args.repeats)
-        amort_kwargs = {
-            "prior_corpus": prior_bytes or None,
-            "coder": args.coder,
-        }
-        if "min_count" in inspect.signature(benchmark_hutter_amortization).parameters:
-            amort_kwargs["min_count"] = args.min_count
+            messages = [msg] * max(1, args.repeats)
+            amort_kwargs = {
+                "prior_corpus": prior_bytes or None,
+                "coder": args.coder,
+            }
+            if "min_count" in inspect.signature(benchmark_hutter_amortization).parameters:
+                amort_kwargs["min_count"] = args.min_count
 
-        report = benchmark_hutter_amortization(messages, **amort_kwargs)  # type: ignore[arg-type]
+            report = benchmark_hutter_amortization(messages, **amort_kwargs)  # type: ignore[arg-type]
+            avg_msg_size = len(msg)
+
         print("=== Hutter Total-Cost Amortization Report ===")
         print(
             f"Messages: {report['message_count']} | "
-            f"Msg Size: {len(msg)} B | "
+            f"Msg Size: {avg_msg_size} B | "
             f"Total Raw: {report['total_raw_bytes']} B"
         )
         print(
