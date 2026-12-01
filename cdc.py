@@ -4,19 +4,24 @@ cdc.py - Content-Defined Chunking (CDC) and Sync-Boundary Framing for Langent.
 Splits arbitrary binary data into variable-size chunks using a rolling polynomial
 hash boundary (Rabin-style fingerprinting). In Langent's predictive architecture,
 CDC boundaries serve two functions:
-  1. Shift-resilient resynchronization points for arithmetic-coded packets.
-  2. Exact deduplication against shared structured history/context stores
-     (replacing the ineffective uniform-entropy dictionary lookup).
+1. Shift-resilient resynchronization points for entropy-coded packets.
+2. Exact deduplication against shared structured history/context stores
+   (replacing the ineffective uniform-entropy dictionary lookup).
 """
 
 import hashlib
-from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 from protocol import (
     AdaptiveByteModel,
+    CODER_ARITHMETIC,
+    CODER_RANS,
+    CODERS,
     Packet,
     PredictiveModel,
-    arithmetic_encode_bytes,
+    TokenPredictiveModel,
+    entropy_encode_bytes,
+    token_encode_bytes,
 )
 
 
@@ -25,6 +30,7 @@ class Chunk(NamedTuple):
     length: int
     digest: str  # SHA-256 hex digest
     data: bytes
+
 
 DEFAULT_MIN_CHUNK_SIZE = 256
 DEFAULT_AVG_CHUNK_SIZE = 1024
@@ -46,7 +52,6 @@ def chunk_data(
     max_size: int = DEFAULT_MAX_CHUNK_SIZE,
     mask: Optional[int] = None,
 ) -> List[Chunk]:
-
     """
     Partition byte data into variable-sized chunks using a rolling hash boundary.
     """
@@ -150,12 +155,15 @@ class SharedContextCache:
 
 def encode_cdc_packets(
     payload: bytes,
-    model: Optional[PredictiveModel] = None,
+    model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
     context_cache: Optional[SharedContextCache] = None,
     min_size: int = DEFAULT_MIN_CHUNK_SIZE,
     avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
     max_size: int = DEFAULT_MAX_CHUNK_SIZE,
     mask: Optional[int] = None,
+    start_seq: int = 0,
+    coder: str = CODER_ARITHMETIC,
+    is_token_stream: bool = False,
 ) -> Tuple[List[Packet], Dict[str, int]]:
     """
     Partition `payload` along content-defined boundaries and encode each chunk into an
@@ -163,19 +171,26 @@ def encode_cdc_packets(
 
     - If `context_cache` already holds a chunk's SHA-256 digest, emits a compact
       32-byte raw digest reference packet (`is_arithmetic_coded=False`, `decoded_length=chunk.length`).
-    - Otherwise, resets the predictive model and arithmetic-encodes the chunk into a
-      self-contained packet (`is_arithmetic_coded=True`, `state_reset=True`).
+    - Otherwise, resets the predictive model and entropy-codes the chunk into a
+      self-contained packet (`is_arithmetic_coded=True`, `state_reset=True`), either
+      byte-by-byte or as variable-length subword BPE tokens (`is_token_stream=True`).
     """
+    if coder not in CODERS:
+        raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
+    use_rans = coder == CODER_RANS
+
     if not payload:
         return (
             [
                 Packet(
-                    0,
+                    start_seq,
                     b"",
                     decoded_length=0,
                     is_last=True,
+                    is_token_stream=is_token_stream,
                     is_arithmetic_coded=True,
                     state_reset=True,
+                    is_rans=use_rans,
                 )
             ],
             {"total_chunks": 0, "cache_hits": 0, "encoded_chunks": 0},
@@ -184,14 +199,17 @@ def encode_cdc_packets(
     chunks = chunk_data(
         payload, min_size=min_size, avg_size=avg_size, max_size=max_size, mask=mask
     )
-    active_model = model if model is not None else AdaptiveByteModel()
+    active_model: Union[PredictiveModel, TokenPredictiveModel] = (
+        model if model is not None else AdaptiveByteModel()
+    )
     packets: List[Packet] = []
 
     cache_hits = 0
     encoded_chunks = 0
 
-    for seq, chunk in enumerate(chunks):
-        is_last = seq == (len(chunks) - 1)
+    for idx, chunk in enumerate(chunks):
+        seq = start_seq + idx
+        is_last = idx == (len(chunks) - 1)
 
         if context_cache is not None and context_cache.contains(chunk.digest):
             cache_hits += 1
@@ -201,22 +219,29 @@ def encode_cdc_packets(
                     payload=bytes.fromhex(chunk.digest),
                     decoded_length=chunk.length,
                     is_last=is_last,
+                    is_token_stream=False,
                     is_arithmetic_coded=False,
                     state_reset=True,
+                    is_rans=False,
                 )
             )
         else:
             encoded_chunks += 1
             active_model.reset()
-            wire_payload = arithmetic_encode_bytes(chunk.data, model=active_model)
+            if is_token_stream:
+                wire_payload = token_encode_bytes(chunk.data, model=active_model, coder=coder)  # type: ignore[arg-type]
+            else:
+                wire_payload = entropy_encode_bytes(chunk.data, model=active_model, coder=coder)  # type: ignore[arg-type]
             packets.append(
                 Packet(
                     seq_num=seq,
                     payload=wire_payload,
                     decoded_length=chunk.length,
                     is_last=is_last,
+                    is_token_stream=is_token_stream,
                     is_arithmetic_coded=True,
                     state_reset=True,
+                    is_rans=use_rans,
                 )
             )
 
