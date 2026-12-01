@@ -3,20 +3,51 @@ Tests for export_embedded.py - C99 static n-gram table and rANS codec generation
 and parity against protocol.py / simulation.py.
 """
 
+import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import List, Sequence
+
 import pytest
 
-from export_embedded import compile_ngram_c99, export_embedded_bundle, render_rans_c99
+from export_embedded import _counts_to_freqs, compile_ngram_c99, export_embedded_bundle, render_rans_c99
 from protocol import RANS_PROB_BITS, RANS_PROB_SCALE, RANSDecoder, RANSEncoder, quantize_cdf
 from simulation import NGramContextModel
 
-
 SAMPLE_CORPUS = (
     b'{"node":"strat-00","seq":100,"alt_m":24100.0,"temp_c":-54.2,"batt_v":16.4,"status":"NOMINAL"}\n'
-    * 20
-)
+) * 20
+
+
+class _StaticCDFModel:
+    """Deterministic static CDF adapter implementing PredictiveModel for parity tests."""
+
+    def __init__(self, cdf: Sequence[int]) -> None:
+        self._cdf = list(cdf)
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self._cdf) - 1
+
+    def get_cdf(self) -> List[int]:
+        return self._cdf
+
+    def observe(self, symbol: int) -> None:
+        pass
+
+    def reset(self) -> None:
+        pass
+
+
+def _to_quantized_cdf(weights: Sequence[int]) -> List[int]:
+    cdf = [0] * (len(weights) + 1)
+    running = 0
+    for i, w in enumerate(weights):
+        running += int(w)
+        cdf[i + 1] = running
+    return quantize_cdf(cdf, prob_bits=RANS_PROB_BITS)
 
 
 def test_compile_ngram_c99_generates_valid_declarations_and_frequencies():
@@ -27,9 +58,6 @@ def test_compile_ngram_c99_generates_valid_declarations_and_frequencies():
     assert "langent_ngram_lookup_freqs" in h_code
     assert "langent_ngram_ctx_keys" in c_code
     assert "langent_ngram_ctx_freqs" in c_code
-
-    # Every frequency row must sum to RANS_PROB_SCALE (4096)
-    import re
 
     for match in re.finditer(r"\{([0-9U,\s]+)\}", c_code):
         vals = [int(tok.strip().rstrip("U")) for tok in match.group(1).split(",") if tok.strip()]
@@ -44,19 +72,8 @@ def test_quantize_cdf_matches_rans_total():
     assert cdf[-1] == RANS_PROB_SCALE
     assert len(cdf) == 257
 
+
 def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
-    import json
-    from export_embedded import _counts_to_freqs
-    from protocol import RANS_PROB_BITS, RANS_PROB_SCALE, RANSDecoder, RANSEncoder, quantize_cdf
-
-    def _to_quantized_cdf(weights):
-        cdf = [0] * (len(weights) + 1)
-        running = 0
-        for i, w in enumerate(weights):
-            running += int(w)
-            cdf[i + 1] = running
-        return quantize_cdf(cdf, prob_bits=RANS_PROB_BITS)
-
     message = (
         b'{"node":"strat-01","seq":105,"alt_m":24250.5,"temp_c":-53.9,"status":"NOMINAL"}\n'
     )
@@ -79,16 +96,17 @@ def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
         assert [cdf[i + 1] - cdf[i] for i in range(256)] == freqs
         assert cdf[0] == 0 and cdf[-1] == RANS_PROB_SCALE
 
-    # Encode multi-byte message with Python RANSEncoder using static fallback/prior CDF
+    # Encode and decode multi-byte message in Python using static fallback CDF
     fallback_freqs = _counts_to_freqs({}, alphabet_size=256, total_scale=RANS_PROB_SCALE)
     fallback_cdf = _to_quantized_cdf(fallback_freqs)
-    py_enc = RANSEncoder()
+
+    py_enc = RANSEncoder(_StaticCDFModel(fallback_cdf))
     for b in message:
-        py_enc.encode_symbol(fallback_cdf[b], fallback_cdf[b + 1])
+        py_enc.encode_symbol(b)
     py_encoded = py_enc.finish()
 
-    py_dec = RANSDecoder(py_encoded)
-    py_decoded = bytes(py_dec.decode_symbol(fallback_cdf) for _ in range(len(message)))
+    py_dec = RANSDecoder(_StaticCDFModel(fallback_cdf), py_encoded)
+    py_decoded = bytes(py_dec.decode_symbol() for _ in range(len(message)))
     assert py_decoded == message
 
     gcc = shutil.which("gcc")
@@ -184,6 +202,7 @@ int main(void) {{
         check=True,
     )
     subprocess.run([str(harness_bin)], check=True)
+
 
 def test_export_embedded_bundle_and_optional_gcc_compile(tmp_path: Path):
     written = export_embedded_bundle(
