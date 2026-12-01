@@ -5,7 +5,8 @@ Implements finite-precision integer arithmetic coding, integer-state rANS, and
 variable-length subword BPE token stream coding (`FLAG_TOKEN_STREAM`) driven by a
 shared deterministic predictive model, packet-isolated coder states and keyframe
 intervals to bound error propagation over lossy wireless links, Reed-Solomon FEC
-integration, CRC32 integrity verification, and channel simulation.
+integration, CRC32 integrity verification, compact 2-byte LoRaWAN framing, and
+channel simulation.
 """
 
 import bisect
@@ -19,7 +20,7 @@ from fec import ReedSolomonError, fec_decode_frame, fec_encode_frame
 MAGIC_BYTES = b"LN"  # Langent Network protocol identifier
 PROTOCOL_VERSION = 2
 
-# Packet header format (Version 2):
+# Standard Packet header format (Version 2):
 # Magic:          2 bytes ('LN')
 # Version:        1 byte  (uint8)
 # Flags:          1 byte  (uint8)
@@ -32,12 +33,21 @@ PROTOCOL_VERSION = 2
 # CRC32 Checksum: 4 bytes (uint32)
 HEADER_STRUCT = struct.Struct(">2s B B I I H")
 CRC_STRUCT = struct.Struct(">I")
+HEADER_SIZE = HEADER_STRUCT.size + CRC_STRUCT.size  # 18 bytes
+
+# Compact LoRaWAN header format (2 bytes):
+# Flags:          1 byte  (uint8, includes FLAG_COMPACT_HEADER = 0x20)
+# Sequence Num:   1 byte  (uint8, seq_num & 0xFF; LoRaWAN MAC FCnt/MIC provides full seq & integrity)
+COMPACT_HEADER_STRUCT = struct.Struct(">B B")
+COMPACT_HEADER_SIZE = COMPACT_HEADER_STRUCT.size  # 2 bytes
 
 FLAG_LAST_PACKET = 0x01
-FLAG_TOKEN_STREAM = 0x02  # Payload is encoded as variable-length subword/BPE tokens
+FLAG_TOKEN_STREAM = 0x02      # Payload is encoded as variable-length subword/BPE tokens
 FLAG_ARITHMETIC_CODED = 0x04
-FLAG_STATE_RESET = 0x08  # Coder interval (and optionally model state) resets on this packet
-FLAG_RANS_CODED = 0x10  # Entropy-coded payload uses the rANS backend instead of arithmetic coder
+FLAG_STATE_RESET = 0x08       # Coder interval (and model state) resets on this packet
+FLAG_RANS_CODED = 0x10        # Entropy-coded payload uses the rANS backend instead of arithmetic coder
+FLAG_COMPACT_HEADER = 0x20    # 2-byte LoRaWAN header (omits magic, uint32 seq/len, and CRC32)
+FLAG_STREAM_FRAGMENT = 0x40   # Compressed bitstream is split across multiple packets
 
 # 32-bit integer arithmetic coding constants (Rissanen-Pasco renormalization)
 CODE_VALUE_BITS = 32
@@ -694,7 +704,9 @@ def token_decode_bytes(
 
 class Packet:
     """
-    Structured packet frame with CRC32 integrity checking and independent coder state support.
+    Structured packet frame supporting both the 18-byte standalone frame (with
+    magic bytes, uint32 sequence/decoded length, and CRC32) and the 2-byte compact
+    LoRaWAN frame (`FLAG_COMPACT_HEADER`, delegating sequence and MIC to LoRaWAN MAC).
     """
 
     def __init__(
@@ -707,11 +719,15 @@ class Packet:
         is_arithmetic_coded: bool = False,
         state_reset: bool = True,
         is_rans: bool = False,
+        compact_header: bool = False,
+        is_stream_fragment: bool = False,
     ):
         """
         `is_arithmetic_coded` marks the payload as entropy-coded by a shared predictor.
         `is_rans` additionally selects the rANS backend for that entropy-coded payload.
         `is_token_stream` marks variable-length subword BPE token coding.
+        `compact_header` emits the 2-byte LoRaWAN header (`[flags, seq_num & 0xFF]`).
+        `is_stream_fragment` indicates a single entropy-coded stream split across packets.
         """
         self.seq_num = seq_num
         self.payload = payload
@@ -721,6 +737,8 @@ class Packet:
         self.is_arithmetic_coded = is_arithmetic_coded
         self.state_reset = state_reset
         self.is_rans = is_rans
+        self.compact_header = compact_header
+        self.is_stream_fragment = is_stream_fragment
 
     @property
     def flags(self) -> int:
@@ -735,6 +753,10 @@ class Packet:
             f |= FLAG_STATE_RESET
         if self.is_rans:
             f |= FLAG_RANS_CODED
+        if self.compact_header:
+            f |= FLAG_COMPACT_HEADER
+        if self.is_stream_fragment:
+            f |= FLAG_STREAM_FRAGMENT
         return f
 
     @property
@@ -744,12 +766,17 @@ class Packet:
             return None
         return CODER_RANS if self.is_rans else CODER_ARITHMETIC
 
-    def serialize(self) -> bytes:
-        """Serialize packet into binary frame with CRC32."""
+    def serialize(self, compact: Optional[bool] = None) -> bytes:
+        """Serialize packet into binary frame (2-byte compact LoRaWAN or 18-byte standalone)."""
+        use_compact = self.compact_header if compact is None else compact
+        if use_compact:
+            flags = self.flags | FLAG_COMPACT_HEADER
+            return COMPACT_HEADER_STRUCT.pack(flags, self.seq_num & 0xFF) + self.payload
+
         header = HEADER_STRUCT.pack(
             MAGIC_BYTES,
             PROTOCOL_VERSION,
-            self.flags,
+            self.flags & ~FLAG_COMPACT_HEADER,
             self.seq_num,
             self.decoded_length,
             len(self.payload),
@@ -759,11 +786,46 @@ class Packet:
         return body + CRC_STRUCT.pack(crc)
 
     @classmethod
-    def deserialize(cls, data: bytes) -> "Packet":
+    def deserialize(
+        cls,
+        data: bytes,
+        compact: Optional[bool] = None,
+        decoded_length: Optional[int] = None,
+    ) -> "Packet":
         """
         Deserialize and validate packet frame.
-        Raises ValueError if invalid magic, version, length, or CRC failure.
+        Auto-detects 2-byte compact LoRaWAN frames via `FLAG_COMPACT_HEADER` (`0x20`,
+        which is never set in `MAGIC_BYTES[0] == ord('L') == 0x4C`).
         """
+        if not data:
+            raise ValueError("Packet data is empty")
+
+        is_compact = (
+            bool(data[0] & FLAG_COMPACT_HEADER)
+            if compact is None
+            else compact
+        )
+        if is_compact:
+            if len(data) < COMPACT_HEADER_SIZE:
+                raise ValueError(
+                    f"Compact packet too short ({len(data)} < {COMPACT_HEADER_SIZE})"
+                )
+            flags, seq_low = COMPACT_HEADER_STRUCT.unpack_from(data, 0)
+            payload = data[COMPACT_HEADER_SIZE:]
+            resolved_len = len(payload) if decoded_length is None else decoded_length
+            return cls(
+                seq_num=seq_low,
+                payload=payload,
+                decoded_length=resolved_len,
+                is_last=bool(flags & FLAG_LAST_PACKET),
+                is_token_stream=bool(flags & FLAG_TOKEN_STREAM),
+                is_arithmetic_coded=bool(flags & FLAG_ARITHMETIC_CODED),
+                state_reset=bool(flags & FLAG_STATE_RESET),
+                is_rans=bool(flags & FLAG_RANS_CODED),
+                compact_header=True,
+                is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
+            )
+
         min_len = HEADER_STRUCT.size + CRC_STRUCT.size
         if len(data) < min_len:
             raise ValueError(f"Packet data too short ({len(data)} < {min_len})")
@@ -794,12 +856,14 @@ class Packet:
         return cls(
             seq_num=seq_num,
             payload=payload,
-            decoded_length=decoded_len,
+            decoded_length=decoded_len if decoded_length is None else decoded_length,
             is_last=bool(flags & FLAG_LAST_PACKET),
             is_token_stream=bool(flags & FLAG_TOKEN_STREAM),
             is_arithmetic_coded=bool(flags & FLAG_ARITHMETIC_CODED),
             state_reset=bool(flags & FLAG_STATE_RESET),
             is_rans=bool(flags & FLAG_RANS_CODED),
+            compact_header=False,
+            is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
         )
 
 
@@ -813,24 +877,27 @@ def fragment_payload(
     coder: str = CODER_ARITHMETIC,
     keyframe_interval: int = 0,
     start_seq: int = 0,
+    compact_lorawan: bool = False,
+    compress_before_fragment: bool = True,
 ) -> List[Packet]:
     """
-    Fragments a payload into framed Packet objects.
+    Encode and fragment a payload into MTU-bounded Packet objects.
 
-    When `use_arithmetic_coding=True`, each chunk is entropy-coded with the selected
-    `coder` backend ("arithmetic" or "rans"), either byte-by-byte or as variable-length
-    subword tokens (`is_token_stream=True`).
-
-    - `reset_model_per_packet=True` (default): every packet is a self-contained
-      keyframe (`state_reset=True`) so drops never desynchronize later packets.
-    - `reset_model_per_packet=False`: the predictive model keeps adapting across
-      packets (sliding-window context carryover). The first packet, and every
-      `keyframe_interval`-th packet when > 0, is still emitted as a keyframe so the
-      receiver has bounded resynchronization points.
+    - `compress_before_fragment=True` (default): entropy-codes the full message once
+      before slicing into MTU wire fragments (`max_payload_per_packet - header_size`),
+      eliminating per-fragment rANS/arithmetic flushes and cold-start entropy overhead.
+    - `compress_before_fragment=False`: slices raw input into chunks first, coding
+      each chunk independently (with keyframes governed by `reset_model_per_packet`
+      and `keyframe_interval`).
+    - `compact_lorawan=True`: uses the 2-byte compact LoRaWAN header (`[flags, seq]`)
+      instead of the 18-byte standalone header.
     """
     if coder not in CODERS:
         raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
     use_rans = use_arithmetic_coding and coder == CODER_RANS
+    hdr_size = COMPACT_HEADER_SIZE if compact_lorawan else HEADER_SIZE
+    wire_budget = max(1, max_payload_per_packet - hdr_size)
+
     if not payload:
         return [
             Packet(
@@ -842,13 +909,59 @@ def fragment_payload(
                 is_arithmetic_coded=use_arithmetic_coding,
                 state_reset=True,
                 is_rans=use_rans,
+                compact_header=compact_lorawan,
+                is_stream_fragment=False,
             )
         ]
 
     active_model: Union[PredictiveModel, TokenPredictiveModel] = (
         model if model is not None else AdaptiveByteModel()
     )
-    packets: List[Packet] = []
+
+    if compress_before_fragment:
+        if use_arithmetic_coding:
+            if reset_model_per_packet:
+                active_model.reset()
+            if is_token_stream:
+                wire_stream = token_encode_bytes(payload, model=active_model, coder=coder)  # type: ignore[arg-type]
+            else:
+                wire_stream = entropy_encode_bytes(payload, model=active_model, coder=coder)  # type: ignore[arg-type]
+        else:
+            wire_stream = payload
+
+        chunks = (
+            [b""]
+            if not wire_stream
+            else [
+                wire_stream[i : i + wire_budget]
+                for i in range(0, len(wire_stream), wire_budget)
+            ]
+        )
+        total_frags = len(chunks)
+        is_multi = total_frags > 1
+        packets: List[Packet] = []
+
+        for idx, wire_chunk in enumerate(chunks):
+            is_first = idx == 0
+            is_last = idx == total_frags - 1
+            packets.append(
+                Packet(
+                    seq_num=start_seq + idx,
+                    payload=wire_chunk,
+                    decoded_length=len(payload) if is_first else 0,
+                    is_last=is_last,
+                    is_token_stream=is_token_stream,
+                    is_arithmetic_coded=use_arithmetic_coding,
+                    state_reset=(reset_model_per_packet and is_first),
+                    is_rans=use_rans,
+                    compact_header=compact_lorawan,
+                    is_stream_fragment=is_multi,
+                )
+            )
+        return packets
+
+    # Per-chunk independent compression mode
+    packets = []
     total_len = len(payload)
     seq = start_seq
 
@@ -883,6 +996,8 @@ def fragment_payload(
                 is_arithmetic_coded=use_arithmetic_coding,
                 state_reset=is_keyframe,
                 is_rans=use_rans,
+                compact_header=compact_lorawan,
+                is_stream_fragment=False,
             )
         )
         seq += 1
@@ -890,42 +1005,66 @@ def fragment_payload(
     return packets
 
 
+def _decode_stream_bytes(
+    compressed_stream: bytes,
+    decoded_length: int,
+    is_arithmetic_coded: bool,
+    is_token_stream: bool,
+    is_rans: bool,
+    state_reset: bool,
+    model: Union[PredictiveModel, TokenPredictiveModel],
+) -> bytes:
+    """Decode a contiguous compressed or raw payload stream."""
+    if not is_arithmetic_coded:
+        return compressed_stream
+    if state_reset:
+        model.reset()
+    if is_token_stream:
+        return token_decode_bytes(
+            compressed_stream,
+            decoded_length=decoded_length,
+            model=model,  # type: ignore[arg-type]
+            coder=CODER_RANS if is_rans else CODER_ARITHMETIC,
+        )
+    if is_rans:
+        return rans_decode_bytes(
+            compressed_stream, decoded_length=decoded_length, model=model  # type: ignore[arg-type]
+        )
+    return arithmetic_decode_bytes(
+        compressed_stream, decoded_length=decoded_length, model=model  # type: ignore[arg-type]
+    )
+
+
 def decode_packet_payload(
     pkt: Packet,
     model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+    decoded_length: Optional[int] = None,
 ) -> bytes:
-    """Decode a single Packet's payload (decompressing if entropy-coded)."""
-    if not pkt.is_arithmetic_coded:
-        return pkt.payload
-
+    """Decode a single standalone Packet's payload (decompressing if entropy-coded)."""
     active_model: Union[PredictiveModel, TokenPredictiveModel] = (
         model if model is not None else AdaptiveByteModel()
     )
-    if pkt.state_reset:
-        active_model.reset()
-    if pkt.is_token_stream:
-        return token_decode_bytes(
-            pkt.payload,
-            decoded_length=pkt.decoded_length,
-            model=active_model,  # type: ignore[arg-type]
-            coder=CODER_RANS if pkt.is_rans else CODER_ARITHMETIC,
-        )
-    if pkt.is_rans:
-        return rans_decode_bytes(
-            pkt.payload, decoded_length=pkt.decoded_length, model=active_model  # type: ignore[arg-type]
-        )
-    return arithmetic_decode_bytes(
-        pkt.payload, decoded_length=pkt.decoded_length, model=active_model  # type: ignore[arg-type]
+    target_len = pkt.decoded_length if decoded_length is None else decoded_length
+    return _decode_stream_bytes(
+        pkt.payload,
+        decoded_length=target_len,
+        is_arithmetic_coded=pkt.is_arithmetic_coded,
+        is_token_stream=pkt.is_token_stream,
+        is_rans=pkt.is_rans,
+        state_reset=pkt.state_reset,
+        model=active_model,
     )
 
 
 def reassemble_packets(
     packets: List[Packet],
     model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+    decoded_length: Optional[int] = None,
 ) -> bytes:
     """
     Reassembles and decodes ordered packets into original payload bytes.
-    Verifies sequential order.
+    Supports both stream-fragmented messages (`FLAG_STREAM_FRAGMENT`) and
+    per-packet independent chunks.
     """
     if not packets:
         return b""
@@ -939,6 +1078,29 @@ def reassemble_packets(
     active_model: Union[PredictiveModel, TokenPredictiveModel] = (
         model if model is not None else AdaptiveByteModel()
     )
+
+    # Stream-fragmented message: concatenate wire fragments first, then entropy-decode once
+    if any(p.is_stream_fragment for p in sorted_pkts):
+        first = sorted_pkts[0]
+        if not sorted_pkts[-1].is_last:
+            raise ValueError("Incomplete stream fragment sequence (missing final fragment)")
+        combined_wire = b"".join(p.payload for p in sorted_pkts)
+        target_len = first.decoded_length if decoded_length is None else decoded_length
+        return _decode_stream_bytes(
+            combined_wire,
+            decoded_length=target_len,
+            is_arithmetic_coded=first.is_arithmetic_coded,
+            is_token_stream=first.is_token_stream,
+            is_rans=first.is_rans,
+            state_reset=first.state_reset,
+            model=active_model,
+        )
+
+    if len(sorted_pkts) == 1 and decoded_length is not None:
+        return decode_packet_payload(
+            sorted_pkts[0], model=active_model, decoded_length=decoded_length
+        )
+
     decoded_chunks = [decode_packet_payload(pkt, model=active_model) for pkt in sorted_pkts]
     return b"".join(decoded_chunks)
 
@@ -1005,6 +1167,8 @@ def simulate_packet_transfer(
     keyframe_interval: int = 0,
     fec_nsym: int = 0,
     is_token_stream: bool = False,
+    compact_lorawan: bool = False,
+    compress_before_fragment: bool = True,
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Simulates encoding, framing, optional Reed-Solomon FEC parity protection,
@@ -1019,8 +1183,10 @@ def simulate_packet_transfer(
         reset_model_per_packet=reset_model_per_packet,
         coder=coder,
         keyframe_interval=keyframe_interval,
+        compact_lorawan=compact_lorawan,
+        compress_before_fragment=compress_before_fragment,
     )
-    raw_frames = [pkt.serialize() for pkt in packets]
+    raw_frames = [pkt.serialize(compact=compact_lorawan) for pkt in packets]
     wire_frames = (
         [fec_encode_frame(frame, fec_nsym) for frame in raw_frames]
         if fec_nsym > 0
@@ -1041,14 +1207,18 @@ def simulate_packet_transfer(
     fec_unrecoverable = 0
     fec_corrected_bytes = 0
 
-    for frame in delivered_frames:
+    for idx, frame in enumerate(delivered_frames):
         try:
             if fec_nsym > 0:
                 repaired_frame, fixed = fec_decode_frame(frame, fec_nsym)
                 fec_corrected_bytes += fixed
             else:
                 repaired_frame = frame
-            pkt = Packet.deserialize(repaired_frame)
+            pkt = Packet.deserialize(
+                repaired_frame,
+                compact=compact_lorawan,
+                decoded_length=(len(payload) if (compact_lorawan and idx == 0) else None),
+            )
             valid_packets.append(pkt)
         except ReedSolomonError:
             fec_unrecoverable += 1
@@ -1063,20 +1233,45 @@ def simulate_packet_transfer(
 
     recovered_chunks: List[bytes] = []
     recovered_bytes = 0
-    in_sync = False
-    expected_seq = 0
 
-    for pkt in sorted_valid:
-        if pkt.state_reset or reset_model_per_packet:
-            in_sync = True
-        elif pkt.seq_num != expected_seq:
-            in_sync = False
+    if any(p.is_stream_fragment for p in sorted_valid):
+        if (
+            len(sorted_valid) == len(packets)
+            and [p.seq_num for p in sorted_valid] == list(range(len(packets)))
+            and sorted_valid[-1].is_last
+        ):
+            first = sorted_valid[0]
+            target_len = len(payload) if compact_lorawan else first.decoded_length
+            combined_wire = b"".join(p.payload for p in sorted_valid)
+            decoded_all = _decode_stream_bytes(
+                combined_wire,
+                decoded_length=target_len,
+                is_arithmetic_coded=first.is_arithmetic_coded,
+                is_token_stream=first.is_token_stream,
+                is_rans=first.is_rans,
+                state_reset=first.state_reset,
+                model=dec_model,
+            )
+            recovered_chunks.append(decoded_all)
+            recovered_bytes = len(decoded_all)
+    else:
+        in_sync = False
+        expected_seq = 0
 
-        if in_sync:
-            decoded_chunk = decode_packet_payload(pkt, model=dec_model)
-            recovered_chunks.append(decoded_chunk)
-            recovered_bytes += len(decoded_chunk)
-            expected_seq = pkt.seq_num + 1
+        for pkt in sorted_valid:
+            if pkt.state_reset or reset_model_per_packet:
+                in_sync = True
+            elif pkt.seq_num != expected_seq:
+                in_sync = False
+
+            if in_sync:
+                target_len = len(payload) if (compact_lorawan and len(packets) == 1) else None
+                decoded_chunk = decode_packet_payload(
+                    pkt, model=dec_model, decoded_length=target_len
+                )
+                recovered_chunks.append(decoded_chunk)
+                recovered_bytes += len(decoded_chunk)
+                expected_seq = pkt.seq_num + 1
 
     can_reconstruct = (
         len(sorted_valid) == len(packets)
