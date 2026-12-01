@@ -379,6 +379,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Minimum transition count to retain when pre-warming NGramContextModel (default: 1)",
     )
+    amortize_parser.add_argument(
+        "--include-llm",
+        action="store_true",
+        help="Include network-port LLMTokenPredictiveModel (subword BPE) in the amortization table",
+    )
+    amortize_parser.add_argument(
+        "--llm-footprint",
+        type=int,
+        default=0,
+        help="Optional Hutter parameter footprint in bytes to charge the LLM strategy (default: 0 for pre-deployed endpoint)",
+    )
+    _add_llm_args(amortize_parser)
 
     # rabin subcommand
     rabin_parser = subparsers.add_parser(
@@ -661,11 +673,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "amortize":
+        extra_models = []
+        if args.include_llm:
+            llm_tok_model = LLMTokenPredictiveModel(
+                host=args.llm_host,
+                port=args.llm_port,
+                model_name=args.llm_model,
+                endpoint_path=args.llm_endpoint,
+                footprint_bytes=args.llm_footprint,
+            )
+            extra_models.append(("llm_subword", llm_tok_model, args.llm_footprint))
         if args.telemetry_frames:
             report = benchmark_short_telemetry_frames(
                 num_frames=max(1, args.repeats),
                 min_count=max(2, args.min_count),
                 coder=args.coder,
+                extra_models=extra_models or None,
             )
             avg_msg_size = report["total_raw_bytes"] // report["message_count"]
         else:
@@ -680,6 +703,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             amort_kwargs = {
                 "prior_corpus": prior_bytes or None,
                 "coder": args.coder,
+                "extra_models": extra_models or None,
             }
             if "min_count" in inspect.signature(benchmark_hutter_amortization).parameters:
                 amort_kwargs["min_count"] = args.min_count
