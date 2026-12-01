@@ -267,8 +267,7 @@ def run_simulation(
     pointer_covered_bytes = sum(t.length for t in pointer_tokens)
     literal_covered_bytes = sum(len(t.literal_bytes) for t in literal_tokens)
 
-    compression_ratio == wire_size / raw_size if raw_size > 0 else 1.0
-    compression_ratio =
+    compression_ratio = wire_size / raw_size if raw_size > 0 else 1.0
 
     return {
         "verified": is_verified,
@@ -290,50 +289,79 @@ def run_simulation(
 # ---------------------------------------------------------------------------
 
 
-class OnlineContextModel:
+class OnlineContextModel(BasePredictiveModel):
     """
-    Deterministic Order-1 Markov byte predictor with Laplace smoothing and
-    online adaptation (zero pre-shared weights required).
-    Demonstrates the video's on-the-fly adaptation principle: both sender and
-    receiver start from an identical uniform prior and update transition counts
-    deterministically after every symbol.
+    Deterministic Order-1 Markov byte predictor with Laplace smoothing,
+    optional shared base-prior pre-warming, and online adaptation.
+
+    When initialized via `OnlineContextModel.from_corpus(corpus)`, `reset()`
+    restores the shared pre-warmed transition table rather than wiping back
+    to a flat uniform prior—eliminating cold-start warmup on small MTU packets.
     """
 
-    def __init__(self, vocab_size: int = 256, step_weight: int = 16, max_row_total: int = 1 << 14):
-        self._vocab_size = vocab_size
-        self._step_weight = step_weight
-        self._max_row_total = min(max_row_total, MAX_FREQ)
+    def __init__(
+        self,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        step_weight: int = DEFAULT_STEP_WEIGHT,
+        max_total: int = DEFAULT_MAX_TOTAL,
+        base_table: Optional[List[List[int]]] = None,
+    ):
+        super().__init__(vocab_size=vocab_size, step_weight=step_weight, max_total=max_total)
         self._prev_symbol: int = 0
-        # 256 x 256 transition table initialized to uniform Laplace prior of 1
-        self._table: List[List[int]] = [[1] * vocab_size for _ in range(vocab_size)]
-        self._row_totals: List[int] = [vocab_size] * vocab_size
 
-    @property
-    def vocab_size(self) -> int:
-        return self._vocab_size
+        if base_table is not None:
+            self._base_table: List[List[int]] = [row[:] for row in base_table]
+        else:
+            self._base_table = [[1] * self._vocab_size for _ in range(self._vocab_size)]
+
+        self._table: List[List[int]] = [row[:] for row in self._base_table]
+        self._row_totals: List[int] = [sum(row) for row in self._table]
+
+    @classmethod
+    def from_corpus(
+        cls,
+        corpus: bytes,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        step_weight: int = DEFAULT_STEP_WEIGHT,
+        prior_weight: int = 4,
+        max_total: int = DEFAULT_MAX_TOTAL,
+    ) -> "OnlineContextModel":
+        """
+        Pre-warm a deterministic Order-1 transition prior from a shared corpus.
+        Both sender and receiver can construct identical models from a shared
+        reference corpus (or deterministic seed generator) with zero wire overhead.
+        """
+        warmed = cls(
+            vocab_size=vocab_size,
+            step_weight=prior_weight,
+            max_total=max_total,
+        )
+        for b in corpus:
+            warmed.observe(b)
+
+        return cls(
+            vocab_size=vocab_size,
+            step_weight=step_weight,
+            max_total=max_total,
+            base_table=warmed._table,
+        )
 
     def model_footprint_bytes(self) -> int:
         """
-        Estimated serialized parameter footprint (256x256 uint16 table = 131,072 bytes;
-        0 bytes if initialized deterministically online from a shared seed/prior).
+        Serialized parameter footprint (256x256 uint16 table = 131,072 bytes;
+        0 bytes when initialized online from a flat prior).
         """
         return self._vocab_size * self._vocab_size * 2
 
     def get_cdf(self) -> List[int]:
-        row = self._table[self._prev_symbol]
-        cdf = [0] * (self._vocab_size + 1)
-        running = 0
-        for i, freq in enumerate(row):
-            running += freq
-            cdf[i + 1] = running
-        return cdf
+        return self._freqs_to_cdf(self._table[self._prev_symbol])
 
     def observe(self, symbol: int) -> None:
         ctx = self._prev_symbol
         self._table[ctx][symbol] += self._step_weight
         self._row_totals[ctx] += self._step_weight
 
-        if self._row_totals[ctx] >= self._max_row_total:
+        if self._row_totals[ctx] >= self._max_total:
             new_total = 0
             row = self._table[ctx]
             for i in range(self._vocab_size):
@@ -344,10 +372,138 @@ class OnlineContextModel:
         self._prev_symbol = symbol
 
     def reset(self) -> None:
+        """Restore context cursor and shared base prior for packet-isolated coding."""
         self._prev_symbol = 0
         for ctx in range(self._vocab_size):
-            self._table[ctx] = [1] * self._vocab_size
-            self._row_totals[ctx] = self._vocab_size
+            self._table[ctx] = self._base_table[ctx][:]
+            self._row_totals[ctx] = sum(self._table[ctx])
+
+
+class NGramContextModel(BasePredictiveModel):
+    """
+    Deterministic Variable-Order (up to `order`-byte context) sparse predictor
+    with integer-only backoff blending and shared base-prior support.
+
+    Captures multi-byte words, syntax tokens, and telemetry field names while
+    guaranteeing bit-exact integer CDFs across CPU/GPU platforms.
+    """
+
+    def __init__(
+        self,
+        order: int = 4,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        step_weight: int = DEFAULT_STEP_WEIGHT * 2,
+        max_total: int = DEFAULT_MAX_TOTAL >> 1,
+        base_contexts: Optional[Dict[bytes, Dict[int, int]]] = None,
+    ):
+        super().__init__(vocab_size=vocab_size, step_weight=step_weight, max_total=max_total)
+        self._order = max(1, order)
+        self._history = bytearray()
+
+        self._base_contexts: Dict[bytes, Dict[int, int]] = (
+            {k: dict(v) for k, v in base_contexts.items()}
+            if base_contexts is not None
+            else {}
+        )
+        self._contexts: Dict[bytes, Dict[int, int]] = {
+            k: dict(v) for k, v in self._base_contexts.items()
+        }
+        self._ctx_totals: Dict[bytes, int] = {
+            k: sum(v.values()) for k, v in self._contexts.items()
+        }
+
+    @classmethod
+    def from_corpus(
+        cls,
+        corpus: bytes,
+        order: int = 4,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        step_weight: int = DEFAULT_STEP_WEIGHT * 2,
+        prior_weight: int = 8,
+        max_total: int = DEFAULT_MAX_TOTAL >> 1,
+    ) -> "NGramContextModel":
+        """Pre-warm multi-order n-gram contexts from a shared reference corpus."""
+        warmed = cls(
+            order=order,
+            vocab_size=vocab_size,
+            step_weight=prior_weight,
+            max_total=max_total,
+        )
+        for b in corpus:
+            warmed.observe(b)
+        return cls(
+            order=order,
+            vocab_size=vocab_size,
+            step_weight=step_weight,
+            max_total=max_total,
+            base_contexts=warmed._contexts,
+        )
+
+    def model_footprint_bytes(self) -> int:
+        """Approximate serialized footprint of sparse context entries (6 bytes/entry)."""
+        entries = sum(len(counts) for counts in self._base_contexts.values())
+        return entries * 6
+
+    def _active_freqs(self) -> List[int]:
+        """Blend longest matching context (orders `order`..1) with uniform Laplace floor."""
+        freqs = [1] * self._vocab_size
+        total = self._vocab_size
+
+        hist_bytes = bytes(self._history)
+        max_k = min(self._order, len(hist_bytes))
+        for k in range(max_k, 0, -1):
+            ctx = hist_bytes[-k:]
+            counts = self._contexts.get(ctx)
+            if counts:
+                ctx_tot = self._ctx_totals[ctx]
+                avail = self._max_total - total
+                if avail <= 0:
+                    break
+                scale = min(1 << k, max(1, avail // max(1, ctx_tot)))
+                for sym, cnt in counts.items():
+                    added = cnt * scale
+                    freqs[sym] += added
+                    total += added
+                break
+
+        return freqs
+
+    def get_cdf(self) -> List[int]:
+        return self._freqs_to_cdf(self._active_freqs())
+
+    def observe(self, symbol: int) -> None:
+        hist_bytes = bytes(self._history)
+        max_k = min(self._order, len(hist_bytes))
+        for k in range(1, max_k + 1):
+            ctx = hist_bytes[-k:]
+            counts = self._contexts.get(ctx)
+            if counts is None:
+                counts = {}
+                self._contexts[ctx] = counts
+                self._ctx_totals[ctx] = 0
+
+            counts[symbol] = counts.get(symbol, 0) + self._step_weight
+            self._ctx_totals[ctx] += self._step_weight
+
+            if self._ctx_totals[ctx] >= self._max_total:
+                new_tot = 0
+                for s in list(counts.keys()):
+                    halved = counts[s] >> 1
+                    if halved > 0:
+                        counts[s] = halved
+                        new_tot += halved
+                    else:
+                        del counts[s]
+                self._ctx_totals[ctx] = new_tot
+
+        self._history.append(symbol)
+        if len(self._history) > self._order:
+            del self._history[0]
+
+    def reset(self) -> None:
+        self._history.clear()
+        self._contexts = {k: dict(v) for k, v in self._base_contexts.items()}
+        self._ctx_totals = {k: sum(v.values()) for k, v in self._contexts.items()}
 
 
 def run_predictive_simulation(
@@ -362,6 +518,7 @@ def run_predictive_simulation(
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Executes an end-to-end predictive arithmetic coding transmission between Alice and Bob.
+
     Measures:
       - `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
       - `compression_ratio`: Compressed payload bytes / raw bytes.
@@ -383,7 +540,7 @@ def run_predictive_simulation(
     else:
         packets = fragment_payload(
             payload,
-            max_payload_per_packet=1024,
+            max_payload_per_packet=DEFAULT_MAX_PACKET_SIZE,
             use_arithmetic_coding=True,
             model=enc_model,
             reset_model_per_packet=True,
@@ -460,6 +617,7 @@ def compare_transmission_strategies(
     payload: bytes,
     entropy_seed: int = 42,
     entropy_pool_size: int = 65536,
+    prior_corpus: Optional[bytes] = None,
 ) -> Dict[str, Dict[str, Union[int, float, bool]]]:
     """
     Runs both the legacy uniform-entropy pointer scheme and the predictive arithmetic
@@ -467,7 +625,20 @@ def compare_transmission_strategies(
     """
     entropy_stream = EntropyStream.from_seed(entropy_seed, entropy_pool_size)
     legacy_metrics = run_simulation(payload, entropy_stream)
-    predictive_metrics = run_predictive_simulation(payload, use_cdc=True)
+
+    if prior_corpus:
+        enc_model: PredictiveModel = NGramContextModel.from_corpus(prior_corpus)
+        dec_model: PredictiveModel = NGramContextModel.from_corpus(prior_corpus)
+    else:
+        enc_model = NGramContextModel()
+        dec_model = NGramContextModel()
+
+    predictive_metrics = run_predictive_simulation(
+        payload,
+        use_cdc=True,
+        encoder_model=enc_model,
+        decoder_model=dec_model,
+    )
 
     return {
         "legacy_entropy_pointers": legacy_metrics,
@@ -493,3 +664,5 @@ if __name__ == "__main__":
     print("\n=== 2. Uniform Random Noise Payload (Shannon Limit Test) ===")
     for name, res in compare_transmission_strategies(random_sample).items():
         print(f"  {name}: {res}")
+
+```
