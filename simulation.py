@@ -32,6 +32,7 @@ from protocol import (
     LossyWirelessChannel,
     Packet,
     PredictiveModel,
+    TokenPredictiveModel,
     decode_packet_payload,
     fragment_payload,
 )
