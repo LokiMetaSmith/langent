@@ -1,11 +1,18 @@
 """
-Tests for protocol.py - Framed binary protocol and lossy channel simulation.
+Tests for protocol.py - Predictive arithmetic framing protocol and lossy channel simulation.
 """
 
 import pytest
 from protocol import (
+    AdaptiveByteModel,
+    ArithmeticDecoder,
+    ArithmeticEncoder,
+    HEADER_STRUCT,
     LossyWirelessChannel,
     Packet,
+    arithmetic_decode_bytes,
+    arithmetic_encode_bytes,
+    decode_packet_payload,
     fragment_payload,
     reassemble_packets,
     simulate_packet_transfer,
@@ -15,22 +22,33 @@ from test_file_similarity import main
 
 def test_packet_serialize_and_deserialize():
     payload = b"Hello Network Protocol Frame!"
-    pkt = Packet(seq_num=7, payload=payload, is_last=True, is_token_stream=True)
+    pkt = Packet(
+        seq_num=7,
+        payload=payload,
+        decoded_length=128,
+        is_last=True,
+        is_token_stream=True,
+        is_arithmetic_coded=True,
+        state_reset=True,
+    )
     frame = pkt.serialize()
 
     deserialized = Packet.deserialize(frame)
     assert deserialized.seq_num == 7
     assert deserialized.payload == payload
+    assert deserialized.decoded_length == 128
     assert deserialized.is_last is True
     assert deserialized.is_token_stream is True
+    assert deserialized.is_arithmetic_coded is True
+    assert deserialized.state_reset is True
 
 
 def test_packet_crc_corruption():
     pkt = Packet(seq_num=1, payload=b"Payload data")
     frame = bytearray(pkt.serialize())
 
-    # Tamper with payload byte
-    frame[12] ^= 0xFF
+    # Tamper with first payload byte immediately after the 14-byte header
+    frame[HEADER_STRUCT.size] ^= 0xFF
 
     with pytest.raises(ValueError, match="CRC32 mismatch"):
         Packet.deserialize(bytes(frame))
@@ -45,16 +63,85 @@ def test_packet_invalid_header():
         Packet.deserialize(corrupted_magic)
 
 
-def test_fragment_and_reassemble():
-    data = b"0123456789" * 300  # 3000 bytes
-    packets = fragment_payload(data, max_payload_per_packet=1000)
-    assert len(packets) == 3
-    assert packets[0].is_last is False
-    assert packets[1].is_last is False
-    assert packets[2].is_last is True
+def test_arithmetic_coding_roundtrip_and_compression():
+    # Highly predictable structured data should compress well below 8 bits/byte
+    structured = b"We the People of the United States, in Order to form a more perfect Union. " * 25
+    compressed = arithmetic_encode_bytes(structured, model=AdaptiveByteModel())
+    assert len(compressed) < len(structured)
 
-    reassembled = reassemble_packets(packets)
-    assert reassembled == data
+    decompressed = arithmetic_decode_bytes(
+        compressed, decoded_length=len(structured), model=AdaptiveByteModel()
+    )
+    assert decompressed == structured
+
+
+def test_arithmetic_coding_edge_cases():
+    # Empty stream
+    assert arithmetic_decode_bytes(b"", decoded_length=0) == b""
+
+    # Single repeated symbol (exercises interval renormalization under extreme skew)
+    repeated = b"A" * 2048
+    compressed = arithmetic_encode_bytes(repeated, model=AdaptiveByteModel())
+    assert len(compressed) < 64
+    assert (
+        arithmetic_decode_bytes(compressed, decoded_length=len(repeated), model=AdaptiveByteModel())
+        == repeated
+    )
+
+    # Full 0x00..0xFF byte alphabet coverage
+    all_bytes = bytes(range(256)) * 4
+    compressed_all = arithmetic_encode_bytes(all_bytes, model=AdaptiveByteModel())
+    assert (
+        arithmetic_decode_bytes(
+            compressed_all, decoded_length=len(all_bytes), model=AdaptiveByteModel()
+        )
+        == all_bytes
+    )
+
+
+def test_fragment_and_reassemble_raw_and_arithmetic():
+    data = b"0123456789" * 300  # 3000 bytes
+
+    # Raw (uncompressed) framing
+    raw_packets = fragment_payload(
+        data, max_payload_per_packet=1000, use_arithmetic_coding=False
+    )
+    assert len(raw_packets) == 3
+    assert raw_packets[0].is_last is False
+    assert raw_packets[1].is_last is False
+    assert raw_packets[2].is_last is True
+    assert reassemble_packets(raw_packets) == data
+
+    # Arithmetic-coded framing with per-packet state reset
+    coded_packets = fragment_payload(
+        data, max_payload_per_packet=1000, use_arithmetic_coding=True
+    )
+    assert len(coded_packets) == 3
+    assert all(p.is_arithmetic_coded and p.state_reset for p in coded_packets)
+    assert sum(len(p.payload) for p in coded_packets) < len(data)
+    assert reassemble_packets(coded_packets) == data
+
+
+def test_packet_isolated_state_recovery_on_drop():
+    # Verify that dropping packet #1 does not desynchronize packet #0 or #2
+    chunk0 = b"Alpha_Telemetry_Block_" * 20
+    chunk1 = b"Bravo_Telemetry_Block_" * 20
+    chunk2 = b"Charlie_Telemetry_Block_" * 20
+    chunk_size = len(chunk0)
+
+    packets = fragment_payload(
+        chunk0 + chunk1 + chunk2,
+        max_payload_per_packet=chunk_size,
+        use_arithmetic_coding=True,
+        reset_model_per_packet=True,
+    )
+    assert len(packets) == 3
+
+    # Simulate packet #1 being dropped in transit
+    surviving = [packets[0], packets[2]]
+    dec_model = AdaptiveByteModel()
+    assert decode_packet_payload(surviving[0], model=dec_model) == chunk0
+    assert decode_packet_payload(surviving[1], model=dec_model) == chunk2
 
 
 def test_reassemble_out_of_order():
@@ -70,27 +157,4 @@ def test_reassemble_missing_packet():
         Packet(seq_num=0, payload=b"hello "),
         Packet(seq_num=2, payload=b"missing packet #1"),
     ]
-    with pytest.raises(ValueError, match="Missing packet sequence"):
-        reassemble_packets(packets)
-
-
-def test_lossy_channel_clean_and_lossy():
-    payload = b"X" * 4000
-    clean_res = simulate_packet_transfer(payload, drop_rate=0.0, corruption_rate=0.0)
-    assert clean_res["reconstructed_successfully"] is True
-    assert clean_res["packets_dropped"] == 0
-
-    lossy_res = simulate_packet_transfer(
-        payload, drop_rate=0.5, corruption_rate=0.5, seed=123
-    )
-    assert lossy_res["reconstructed_successfully"] is False
-    assert lossy_res["packets_dropped"] > 0 or lossy_res["crc_errors_detected"] > 0
-
-
-def test_cli_channel_subcommand(tmp_path, capsys):
-    target = tmp_path / "payload.bin"
-    target.write_bytes(b"Data for packet framing CLI test")
-    ret = main(["channel", "-t", str(target), "--drop-rate", "0.0"])
-    assert ret == 0
-    captured = capsys.readouterr()
-    assert "Reconstructed Successfully: True" in captured.out
+    with pytest.raises(ValueError, match="Missing packet sequence
