@@ -52,3 +52,34 @@ As highlighted in the video, compressing a 10 KB file down to 1 KB using a 500 M
 ---
 
 **Recommended Next Step:** Build **`llm_predictor.py`** (connecting a local quantized model's deterministic integer-quantized logits into `ArithmeticEncoder` + `FLAG_TOKEN_STREAM`) or add **Reed-Solomon FEC + multi-message Hutter amortization** to `protocol.py` and `simulation.py`. Which direction do you want to tackle next?
+High-leverage features to consider next, ordered by impact on real LoRaWAN and embedded deployments:
+
+### 1. Cross-Packet Erasure Coding for Multi-Fragment Streams (`fec.py` + `protocol.py`)
+
+* **Problem:** Intra-packet Reed-Solomon (`fec_nsym`) repairs flipped bytes *inside* a delivered frame, but if a multi-packet `FLAG_STREAM_FRAGMENT` transfer (e.g., a 256-byte message split across 4 packets at US915 DR0 `11 B` MTU) loses even 1 packet, `reassemble_packets` cannot decode the bitstream.
+* **Feature:** Add $K$-of-$N$ systematic erasure coding over $\text{GF}(2^8)$ across fragments (emitting $K$ data packets + $M$ parity packets). Bob reconstructs the full compressed stream from any $K$ surviving packets without uplink ARQ retries or extra LoRaWAN Class A RX windows.
+
+### 2. Static N-Gram Table Compiler & C99 / `no_std` Rust Codec
+
+* **Problem:** End nodes (STM32 / ESP32-S3 + SX1262) cannot run Python or multi-gigabyte LLMs, yet they generate the majority of uplink telemetry.
+* **Feature:** Add an exporter that compiles a pruned `NGramContextModel` (`~5.2 KB`) into a flat, zero-allocation C99 `const` array (and matching `no_std` Rust crate) alongside a ~150-line integer-only `rANS` encoder/decoder and 2-byte compact header parser, verified bit-exact against `protocol.py` test vectors.
+
+### 3. `llama.cpp` KV-Cache Prefix Reuse (`cache_prompt: true`)
+
+* **Problem:** Re-sending a long `--llm-system-prompt` schema prefix on every token step re-evaluates prompt tokens over HTTP if slot caching is disabled.
+* **Feature:** Pass `"cache_prompt": true` (and optional `"id_slot"`) in `LLMPredictiveModel` / `LLMTokenPredictiveModel` payloads so `llama-server` pins the static schema prefix in KV cache and only evaluates the 1–2 newly observed bytes/tokens per step—cutting encode/decode latency on local GPUs/APUs by an order of magnitude.
+
+### 4. ACK-Synchronized Rolling Context Window (Delta Frame Priming)
+
+* **Problem:** Resetting to a static schema prefix at every packet boundary discards temporal continuity across sequential telemetry frames (`alt_m`, `temp_c`, `batt_v`, GPS coordinates).
+* **Feature:** Allow sender and receiver to key the model's context prefix off the last confirmed LoRaWAN `FCnt` ACK (or explicit 1-byte `ctx_id` in the compact header). When frame $N-1$ was ACKed, both endpoints prime frame $N$ with frame $N-1$ + static schema; if an ACK is missed, both automatically fall back to the static schema prior without desynchronizing.
+
+### 5. LoRaWAN ADR Profile & SX1262 Time-on-Air / Energy Model (`simulation.py`)
+
+* **Problem:** Wire byte count alone does not capture spreading-factor airtime jumps, FCC 400 ms dwell-time violations, or transmit energy budgets.
+* **Feature:** Add regional data-rate presets (`--lora-region US915 --dr 1`, `EU868`, etc.) that automatically configure `max_packet_size`, compute exact LoRa symbol Time-on-Air (ms) and SX1262 energy ($\text{mJ}$ at $+14/+22\text{ dBm}$), flag dwell-time violations, and dynamically step `fec_nsym` up or down based on simulated SNR/PER.
+
+### 6. Live Radio / Mesh Transport Adapter (Serial KISS / Reticulum LXMF)
+
+* **Problem:** Testing stops at `LossyWirelessChannel` simulation rather than pushing compact frames over physical sub-GHz hardware.
+* **Feature:** Add a thin framing bridge (`transport.py`) that wraps serialized `Packet` bytes into KISS serial frames or Reticulum/LXMF `Packet` payloads for benchtop RF testing between two USB-connected LoRa transceivers.
