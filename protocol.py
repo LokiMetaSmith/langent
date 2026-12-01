@@ -1,9 +1,10 @@
 """
 protocol.py - Predictive Arithmetic Framing Protocol and Lossy Channel Simulator for Langent.
 
-Implements finite-precision integer arithmetic coding driven by a shared deterministic
-predictive model, packet-isolated coder states to prevent error propagation over lossy
-wireless links, CRC32 integrity verification, and channel simulation.
+Implements finite-precision integer arithmetic coding and rANS driven by a shared
+deterministic predictive model, packet-isolated coder states and keyframe intervals
+to bound error propagation over lossy wireless links, Reed-Solomon FEC integration,
+CRC32 integrity verification, and channel simulation.
 """
 
 import bisect
@@ -11,6 +12,7 @@ import random
 import struct
 import zlib
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union
+
 from fec import ReedSolomonError, fec_decode_frame, fec_encode_frame
 
 MAGIC_BYTES = b"LN"  # Langent Network protocol identifier
@@ -21,7 +23,7 @@ PROTOCOL_VERSION = 2
 # Version:        1 byte  (uint8)
 # Flags:          1 byte  (uint8)
 # Sequence Num:   4 bytes (uint32)
-# Decoded Length: 4 bytes (uint32) -> exact symbol/byte count for arithmetic decoding termination
+# Decoded Length: 4 bytes (uint32) -> exact symbol/byte count for entropy decoding termination
 # Payload Length: 2 bytes (uint16) -> wire byte length of compressed payload
 # Header total  = 14 bytes
 # Followed by:
@@ -688,7 +690,7 @@ def decode_packet_payload(
     pkt: Packet,
     model: Optional[PredictiveModel] = None,
 ) -> bytes:
-    """Decode a single Packet's payload (decompressing if arithmetic-coded)."""
+    """Decode a single Packet's payload (decompressing if entropy-coded)."""
     if not pkt.is_arithmetic_coded:
         return pkt.payload
 
@@ -773,6 +775,7 @@ class LossyWirelessChannel:
         }
         return received, stats
 
+
 def simulate_packet_transfer(
     payload: bytes,
     drop_rate: float = 0.0,
@@ -835,23 +838,32 @@ def simulate_packet_transfer(
         except ValueError:
             crc_errors += 1
 
+    # Single synchronized pass tracking keyframe boundaries and sequence continuity
     dec_model = decoder_model if decoder_model is not None else AdaptiveByteModel()
-    recovered_bytes = 0
-    for pkt in sorted(valid_packets, key=lambda p: p.seq_num):
-        if pkt.state_reset or reset_model_per_packet:
-            decoded_chunk = decode_packet_payload(pkt, model=dec_model)
-            recovered_bytes += len(decoded_chunk)
+    sorted_valid = sorted(valid_packets, key=lambda p: p.seq_num)
 
-    can_reconstruct = False
-    try:
-        reassembled_data = reassemble_packets(
-            valid_packets,
-            model=decoder_model if decoder_model is not None else AdaptiveByteModel(),
-        )
-        if len(valid_packets) == len(packets) and reassembled_data == payload:
-            can_reconstruct = True
-    except ValueError:
-        can_reconstruct = False
+    recovered_chunks: List[bytes] = []
+    recovered_bytes = 0
+    in_sync = False
+    expected_seq = 0
+
+    for pkt in sorted_valid:
+        if pkt.state_reset or reset_model_per_packet:
+            in_sync = True
+        elif pkt.seq_num != expected_seq:
+            in_sync = False
+
+        if in_sync:
+            decoded_chunk = decode_packet_payload(pkt, model=dec_model)
+            recovered_chunks.append(decoded_chunk)
+            recovered_bytes += len(decoded_chunk)
+            expected_seq = pkt.seq_num + 1
+
+    can_reconstruct = (
+        len(sorted_valid) == len(packets)
+        and recovered_bytes == len(payload)
+        and b"".join(recovered_chunks) == payload
+    )
 
     bits_per_input_byte = (
         (compressed_payload_bytes * 8.0 / len(payload)) if len(payload) > 0 else 0.0
