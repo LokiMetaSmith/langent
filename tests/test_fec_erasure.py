@@ -56,3 +56,108 @@ def test_stream_fragment_erasure_burst_roundtrip():
         original_stream_len=orig_len,
     )
     assert reconstructed_wire == b"".join(raw_frags)
+
+def test_simulate_packet_transfer_recovers_dropped_fragment_with_erasure_parity(monkeypatch):
+    from protocol import LossyWirelessChannel, simulate_packet_transfer
+
+    payload = (
+        b'{"node":"strat-03","seq":777,"alt_m":24650.0,"temp_c":-53.2,"batt_v":16.1,"status":"NOMINAL"}\n'
+        * 6
+    )
+
+    # Without erasure parity, dropping a single packet in a multi-fragment stream fails
+    no_fec_sim = simulate_packet_transfer(
+        payload,
+        drop_rate=0.25,
+        corruption_rate=0.0,
+        max_packet_size=53,
+        use_arithmetic_coding=True,
+        encoder_model=AdaptiveByteModel(),
+        decoder_model=AdaptiveByteModel(),
+        seed=11,
+        coder=CODER_RANS,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+        erasure_parity=0,
+    )
+    assert no_fec_sim["total_packets"] > 1
+    assert no_fec_sim["packets_dropped"] > 0
+    assert no_fec_sim["reconstructed_successfully"] is False
+
+    # Drop exactly data fragment #0 deterministically while keeping remaining data + parity shards
+    orig_transmit = LossyWirelessChannel.transmit
+
+    def _drop_first_frame(self, raw_frames):
+        delivered, stats = orig_transmit(self, raw_frames)
+        if len(raw_frames) >= 3 and len(delivered) == len(raw_frames):
+            stats["dropped"] += 1
+            stats["delivered"] -= 1
+            return delivered[1:], stats
+        return delivered, stats
+
+    monkeypatch.setattr(LossyWirelessChannel, "transmit", _drop_first_frame)
+
+    erasure_sim = simulate_packet_transfer(
+        payload,
+        drop_rate=0.0,
+        corruption_rate=0.0,
+        max_packet_size=53,
+        use_arithmetic_coding=True,
+        encoder_model=AdaptiveByteModel(),
+        decoder_model=AdaptiveByteModel(),
+        seed=11,
+        coder=CODER_RANS,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+        erasure_parity=1,
+    )
+    assert erasure_sim["erasure_parity_bytes"] > 0
+    assert erasure_sim["packets_dropped"] == 1
+    assert erasure_sim["reconstructed_successfully"] is True
+    assert erasure_sim["recovered_payload_bytes"] == len(payload)
+
+
+def test_channel_cli_erasure_parity_recovers_dropped_fragment(tmp_path, monkeypatch, capsys):
+    from protocol import LossyWirelessChannel
+    from test_file_similarity import main
+
+    payload = (
+        b'{"node":"strat-04","seq":888,"alt_m":24800.0,"temp_c":-52.9,"batt_v":16.0,"status":"NOMINAL"}\n'
+        * 6
+    )
+    target_file = tmp_path / "telemetry_burst.json"
+    target_file.write_bytes(payload)
+
+    orig_transmit = LossyWirelessChannel.transmit
+
+    def _drop_first_frame(self, raw_frames):
+        delivered, stats = orig_transmit(self, raw_frames)
+        if len(raw_frames) >= 3 and len(delivered) == len(raw_frames):
+            stats["dropped"] += 1
+            stats["delivered"] -= 1
+            return delivered[1:], stats
+        return delivered, stats
+
+    monkeypatch.setattr(LossyWirelessChannel, "transmit", _drop_first_frame)
+
+    rc = main(
+        [
+            "channel",
+            "-t",
+            str(target_file),
+            "--coder",
+            "rans",
+            "--max-packet-size",
+            "53",
+            "--compact-lorawan",
+            "--erasure-parity",
+            "1",
+            "--seed",
+            "11",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "packets_dropped: 1" in out
+    assert "reconstructed_successfully: True" in out
+    assert f"recovered_payload_bytes: {len(payload)}" in out
