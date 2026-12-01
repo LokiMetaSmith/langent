@@ -1,0 +1,313 @@
+"""
+llm_predictor.py - Network-Port LLM PredictiveModel Adapter for Langent.
+
+Connects to a local or remote LLM server over an HTTP network port (supporting
+OpenAI-compatible `/v1/completions` and `llama.cpp` `/completion` endpoints)
+and converts next-token logprobs into deterministic, bit-exact 16-bit integer
+CDFs for `ArithmeticEncoder`/`ArithmeticDecoder` and `RANSEncoder`/`RANSDecoder`.
+"""
+
+import json
+import urllib.error
+import urllib.request
+from typing import Dict, List, Optional, Sequence
+
+from protocol import (
+    BasePredictiveModel,
+    DEFAULT_MAX_TOTAL,
+    DEFAULT_VOCAB_SIZE,
+    MAX_FREQ,
+)
+
+DEFAULT_LLM_HOST = "127.0.0.1"
+DEFAULT_LLM_PORT = 8080
+DEFAULT_TOP_LOGPROBS = 64
+DEFAULT_CONTEXT_WINDOW = 512
+DEFAULT_TIMEOUT_SEC = 10.0
+
+# Fixed-point integer approximation of 2^(-x / 1024) scaled by 2^16 for x in [0, 1023]
+# Used to convert quantized log-probabilities into integer frequencies without float drift.
+_LN2_MILLINATS = 710  # round(ln(2) * 1024)
+_EXP2_FRAC_LUT: List[int] = [
+    round((1 << 16) * (2.0 ** (-i / 1024.0))) for i in range(1024)
+]
+
+
+def _fixed_exp_neg_millinats(delta_millinats: int) -> int:
+    """
+    Pure-integer approximation of round(65536 * exp(-delta_millinats / 1024)).
+    Guaranteed bit-exact across CPU/GPU platforms.
+    """
+    if delta_millinats <= 0:
+        return 1 << 16
+    # Convert natural-log millinats to base-2 fixed-point (1024 units = 1 bit)
+    scaled_bits = (delta_millinats << 10) // _LN2_MILLINATS
+    whole_shifts = scaled_bits >> 10
+    if whole_shifts >= 16:
+        return 1
+    frac = scaled_bits & 1023
+    return max(1, _EXP2_FRAC_LUT[frac] >> whole_shifts)
+
+
+def quantize_logprobs_to_freqs(
+    byte_logprobs: Dict[int, float],
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    max_total: int = MAX_FREQ,
+) -> List[int]:
+    """
+    Convert sparse next-byte log-probabilities into a strictly positive integer
+    frequency list of length `vocab_size` whose sum is <= `max_total`.
+    """
+    freqs = [1] * vocab_size
+    if not byte_logprobs:
+        return freqs
+
+    quantized: Dict[int, int] = {}
+    for sym, lp in byte_logprobs.items():
+        if 0 <= sym < vocab_size:
+            quantized[sym] = int(round(lp * 1024.0))
+
+    if not quantized:
+        return freqs
+
+    max_lp = max(quantized.values())
+    raw_weights: Dict[int, int] = {
+        sym: _fixed_exp_neg_millinats(max_lp - lp_q) for sym, lp_q in quantized.items()
+    }
+
+    # Reserve 1 count per unseen symbol for Laplace lossless floor
+    unseen_count = vocab_size - len(raw_weights)
+    budget = max_total - unseen_count
+    weight_sum = sum(raw_weights.values())
+
+    if budget > len(raw_weights) and weight_sum > 0:
+        for sym, w in raw_weights.items():
+            scaled = (w * budget) // weight_sum
+            freqs[sym] = max(1, scaled)
+
+    return freqs
+
+
+def _split_utf8_prefix(history: bytes) -> tuple[str, bytes]:
+    """
+    Split `history` into (valid_utf8_text, trailing_incomplete_utf8_bytes) so
+    multi-byte UTF-8 characters can be predicted byte-by-byte from subword tokens.
+    """
+    if not history:
+        return "", b""
+
+    # At most 3 trailing bytes can belong to an incomplete UTF-8 codepoint
+    max_tail = min(3, len(history))
+    for tail_len in range(max_tail + 1):
+        prefix = history[:-tail_len] if tail_len > 0 else history
+        tail = history[-tail_len:] if tail_len > 0 else b""
+        try:
+            return prefix.decode("utf-8"), tail
+        except UnicodeDecodeError:
+            continue
+
+    # Non-UTF8 arbitrary binary stream fallback
+    return history.decode("latin-1"), b""
+
+
+class NetworkLogitClient:
+    """
+    Lightweight HTTP client querying a local or remote LLM server port for
+    next-token logprobs. Supports OpenAI-compatible `/v1/completions` and
+    `llama.cpp` `/completion` JSON schemas.
+    """
+
+    def __init__(
+        self,
+        host: str = DEFAULT_LLM_HOST,
+        port: int = DEFAULT_LLM_PORT,
+        model_name: str = "local-model",
+        top_k: int = DEFAULT_TOP_LOGPROBS,
+        api_key: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
+        endpoint_path: str = "/v1/completions",
+    ):
+        self.host = host
+        self.port = port
+        self.model_name = model_name
+        self.top_k = top_k
+        self.api_key = api_key
+        self.timeout = timeout
+        self.endpoint_path = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}{self.endpoint_path}"
+
+    def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
+        """
+        Query the configured host:port for top-K next-token log-probabilities.
+        Returns a mapping of `{token_string: logprob}`.
+        """
+        if self.endpoint_path == "/completion":
+            payload = {
+                "prompt": prompt,
+                "n_predict": 1,
+                "temperature": 0.0,
+                "n_probs": self.top_k,
+                "cache_prompt": True,
+            }
+        else:
+            payload = {
+                "model": self.model_name,
+                "prompt": prompt,
+                "max_tokens": 1,
+                "temperature": 0.0,
+                "logprobs": self.top_k,
+            }
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as exc:
+            raise ConnectionError(
+                f"Failed to query LLM logit endpoint at {self.url}: {exc}"
+            ) from exc
+
+        return self._parse_response(body)
+
+    @staticmethod
+    def _parse_response(body: dict) -> Dict[str, float]:
+        # 1. OpenAI-compatible `/v1/completions` response
+        choices = body.get("choices")
+        if choices and isinstance(choices, list):
+            logprobs_obj = choices[0].get("logprobs") or {}
+            top_list = logprobs_obj.get("top_logprobs")
+            if top_list and isinstance(top_list, list) and isinstance(top_list[0], dict):
+                return {str(tok): float(lp) for tok, lp in top_list[0].items()}
+
+        # 2. `llama.cpp` native `/completion` response (`completion_probabilities`)
+        comp_probs = body.get("completion_probabilities")
+        if comp_probs and isinstance(comp_probs, list):
+            probs_list = comp_probs[0].get("probs") or []
+            out: Dict[str, float] = {}
+            for entry in probs_list:
+                tok = entry.get("tok_str") or entry.get("token")
+                if tok is not None:
+                    if "logprob" in entry:
+                        out[str(tok)] = float(entry["logprob"])
+                    elif "prob" in entry and entry["prob"] > 0:
+                        import math
+                        out[str(tok)] = math.log(float(entry["prob"]))
+            return out
+
+        return {}
+
+
+class LLMPredictiveModel(BasePredictiveModel):
+    """
+    Deterministic byte-level `PredictiveModel` backed by a local or remote LLM
+    server listening on `host:port`.
+
+    Both sender and receiver point `LLMPredictiveModel` at identically configured
+    endpoints (same model weights, `temperature=0`, `top_k`, and `context_window`).
+    At each byte step, candidate next-token logprobs are projected onto the next
+    byte (`0..255`) and quantized into a bit-exact integer CDF.
+    """
+
+    def __init__(
+        self,
+        host: str = DEFAULT_LLM_HOST,
+        port: int = DEFAULT_LLM_PORT,
+        model_name: str = "local-model",
+        top_k: int = DEFAULT_TOP_LOGPROBS,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+        api_key: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
+        endpoint_path: str = "/v1/completions",
+        system_prompt: str = "",
+        footprint_bytes: int = 0,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        max_total: int = MAX_FREQ,
+        client: Optional[NetworkLogitClient] = None,
+    ):
+        super().__init__(
+            vocab_size=vocab_size,
+            step_weight=1,
+            max_total=min(max_total, MAX_FREQ),
+        )
+        self._max_total = min(max_total, MAX_FREQ)
+        self._context_window = max(1, context_window)
+        self._system_prompt = system_prompt
+        self._footprint_bytes = footprint_bytes
+        self._history = bytearray()
+        self._cdf_cache: Dict[bytes, List[int]] = {}
+        self.client = client or NetworkLogitClient(
+            host=host,
+            port=port,
+            model_name=model_name,
+            top_k=top_k,
+            api_key=api_key,
+            timeout=timeout,
+            endpoint_path=endpoint_path,
+        )
+
+    def model_footprint_bytes(self) -> int:
+        return self._footprint_bytes
+
+    def _project_tokens_to_byte_logprobs(
+        self, token_logprobs: Dict[str, float], utf8_tail: bytes
+    ) -> Dict[int, float]:
+        """
+        Project subword token logprobs onto the next single byte (`0..255`),
+        matching any in-progress multi-byte UTF-8 sequence (`utf8_tail`).
+        """
+        byte_lps: Dict[int, float] = {}
+        tail_len = len(utf8_tail)
+
+        for tok_str, lp in token_logprobs.items():
+            tok_bytes = tok_str.encode("utf-8")
+            if len(tok_bytes) <= tail_len:
+                continue
+            if tail_len > 0 and not tok_bytes.startswith(utf8_tail):
+                continue
+            next_byte = tok_bytes[tail_len]
+            # Keep strongest logprob mass for colliding prefixes (deterministic max-pool)
+            if next_byte not in byte_lps or lp > byte_lps[next_byte]:
+                byte_lps[next_byte] = lp
+
+        return byte_lps
+
+    def get_cdf(self) -> List[int]:
+        ctx_key = bytes(self._history[-self._context_window :])
+        cached = self._cdf_cache.get(ctx_key)
+        if cached is not None:
+            return cached
+
+        prompt_body, utf8_tail = _split_utf8_prefix(ctx_key)
+        full_prompt = f"{self._system_prompt}{prompt_body}"
+        token_logprobs = self.client.fetch_top_token_logprobs(full_prompt)
+        byte_logprobs = self._project_tokens_to_byte_logprobs(token_logprobs, utf8_tail)
+        freqs = quantize_logprobs_to_freqs(
+            byte_logprobs, vocab_size=self._vocab_size, max_total=self._max_total
+        )
+        cdf = self._freqs_to_cdf(freqs)
+
+        # Bound cache size while keeping intra-packet context lookups fast
+        if len(self._cdf_cache) >= 4096:
+            self._cdf_cache.clear()
+        self._cdf_cache[ctx_key] = cdf
+        return cdf
+
+    def observe(self, symbol: int) -> None:
+        self._history.append(symbol)
+        if len(self._history) > self._context_window:
+            del self._history[0]
+
+    def reset(self) -> None:
+        self._history.clear()
