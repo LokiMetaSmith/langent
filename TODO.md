@@ -121,7 +121,7 @@ High-leverage features to consider next, ordered by impact on real LoRaWAN and e
 * **Problem:** Testing stops at `LossyWirelessChannel` simulation rather than pushing compact frames over physical sub-GHz hardware.
 * **Feature:** Add a thin framing bridge (`transport.py`) that wraps serialized `Packet` bytes into KISS serial frames or Reticulum/LXMF `Packet` payloads for benchtop RF testing between two USB-connected LoRa transceivers.
 
-* # Langent Project Roadmap & TODO
+# Langent Project Roadmap & TODO
 
 **Core Principle:** Every architectural hypothesis, feature, and protocol change in Langent is tracked to resolution. No feature or line of inquiry is silently dropped—ideas falsified by information theory or superseded by superior designs are explicitly documented with the empirical and theoretical rationale behind their disposition.
 
@@ -134,7 +134,7 @@ High-leverage features to consider next, ordered by impact on real LoRaWAN and e
 - [x] **Python 3 Binary Modernization:** Migrated all pattern-matching, chunking, and framing routines to strict Python 3 `bytes` / `bytearray` operations.
 - [x] **Flexible `argparse` CLI (`test_file_similarity.py`):** Replaced hardcoded Windows paths (`C:\Users\Owner\...`) with modular subcommands (`downloads`, `file`, `rabin`, `simulate`, `predict`, `xor`, `channel`, `cdc`, `benchmark`, `amortize`) and shared framing/LLM option groups (`_add_framing_args`, `_add_llm_args`).
 - [x] **Standard Packaging (`pyproject.toml`):** Configured standard Python packaging exposing the `langent` console entry point.
-- [x] **Automated Test Suite (`tests/`):** Built a comprehensive `pytest` suite (`test_cdc.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`) covering edge cases, bit-exact round-trip invariants, CLI invocations, and channel fault recovery.
+- [x] **Automated Test Suite (`tests/`):** Built a comprehensive `pytest` suite (`test_cdc.py`, `test_embedded_parity.py`, `test_fec.py`, `test_fec_erasure.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_reticulum_transport.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`) covering edge cases, bit-exact round-trip invariants, CLI invocations, and channel fault recovery.
 - [x] **End-to-End Verification Script (`run_sim`):** Maintained an automated end-to-end validation runner executing `pytest -v`, built-in strategy comparisons, offline n-gram/FEC simulations, and live local LLM endpoint checks.
 
 ### B. Pattern Matching, CDC & Legacy Baseline Falsification
@@ -143,7 +143,7 @@ High-leverage features to consider next, ordered by impact on real LoRaWAN and e
 - [x] **XOR Stream & Predictive Residual Simulator (`xor_stream.py` / `xor`):** Implemented One-Time Pad XOR simulation alongside physical RF noise divergence modeling (`--ber`) and predictive residual entropy collapse (`R = M ^ M_hat`, `--predictive`).
 - [x] **Content-Defined Chunking & Shared Context Cache (`cdc.py` / `cdc`):** Implemented rolling-hash CDC (`chunk_data`, `evaluate_chunk_overlap`, `SharedContextCache`, `encode_cdc_packets`) to align entropy coder resets along shift-resilient boundaries and deduplicate shared reference blocks at zero wire cost.
 
-### C. Entropy Coders & Predictive Models
+### C. Entropy Coders, Predictive Models & Embedded C99 Export
 - [x] **32-Bit Integer Arithmetic Coder (`protocol.py`):** Implemented finite-precision `ArithmeticEncoder` and `ArithmeticDecoder` using Rissanen–Pasco integer renormalization (`16-bit` quantized CDF precision) to eliminate floating-point drift across heterogeneous CPUs.
 - [x] **Integer-State rANS Backend (`protocol.py` / `--coder rans`):** Implemented Duda's single-integer-state `RANSEncoder` and `RANSDecoder` with deterministic CDF rescaling (`quantize_cdf`) for fast byte-aligned renormalization.
 - [x] **Local Deterministic Predictors (`protocol.py` & `simulation.py`):**
@@ -154,12 +154,14 @@ High-leverage features to consider next, ordered by impact on real LoRaWAN and e
   - Implemented `LLMPredictiveModel` (byte-level) and `LLMTokenPredictiveModel` (`FLAG_TOKEN_STREAM`, greedy longest-prefix subword matching with 1 predictor step per multi-byte token).
   - Supported both `llama.cpp` native `/completion` (`completion_probabilities`) and OpenAI-compatible `/v1/completions` (`logprobs`) endpoints with deterministic top-$K$ sorting and integer CDF quantization.
   - Added out-of-band static schema priming (`--llm-system-prompt` / `--llm-system-prompt-file`) to eliminate cold-start entropy on short packets at zero wire cost.
+- [x] **Embedded C99 Static N-Gram + rANS Codec (`export_embedded.py` & `tests/test_embedded_parity.py`):** Implemented static C99 `const` lookup table compilation (`compile_ngram_c99`, `export_embedded_bundle`) with binary-search context lookup alongside a standalone, zero-allocation integer-only C99 rANS encoder/decoder (`render_rans_c99`), verified with `gcc -std=c99` parity checks.
 
-### D. Framing, Wireless Resilience, LoRaWAN Optimization & Hutter Accounting
+### D. Framing, Wireless Resilience, LoRaWAN ADR/SX1262 Profiling & Hutter Accounting
 - [x] **Framed Binary Protocol v2 (`protocol.py`):** Implemented `Packet` serialization/deserialization with magic bytes (`LN`), protocol version, flags, sequence numbers, exact `decoded_length` termination, and CRC32 integrity checks.
 - [x] **Packet-Isolated & Sliding-Window Context Carryover (`protocol.py` / `channel`):** Supported per-packet coder/model resets (`state_reset=True`) for drop isolation as well as multi-packet model carryover (`state_reset=False`) bounded by periodic keyframes (`--keyframe-interval`).
 - [x] **Reed-Solomon Forward Error Correction (`fec.py` / `--fec-nsym`):** Implemented pure-Python $\text{GF}(2^8)$ Reed-Solomon block coding integrated into `Packet` framing and `LossyWirelessChannel`, including automatic MTU parity reservation (`_max_frame_bytes_for_fec`) so post-FEC wire frames never exceed `--max-packet-size`.
 - [x] **2-Byte Compact LoRaWAN Framing (`--compact-lorawan`):** Implemented `FLAG_COMPACT_HEADER` (`[flags, seq]`, eliding redundant sequence and CRC fields already guaranteed by LoRaWAN MAC `FCnt` and `MIC`) paired with stream-level compress-before-fragment MTU slicing (`FLAG_STREAM_FRAGMENT`). Achieved **37.9 B/frame** (**1.1844 bits/byte**, single-packet US915 DR1 delivery within the `53 B` MTU) using `Qwen3.5-9B-Q4_K_M`.
+- [x] **LoRaWAN Regional ADR Presets & SX1262 Time-on-Air / Energy Profiler (`simulation.py` & `tests/test_simulation.py`):** Implemented `US915` and `EU868` regional data-rate profiles (`LoRaWANDataRateProfile`, `get_lorawan_profile`), Semtech SX1262 transmit current estimation (`sx1262_tx_current_ma`), LoRa Time-on-Air calculation with automatic Low Data Rate Optimization (`compute_lora_time_on_air_ms`), and end-to-end uplink profiling (`profile_lorawan_transmission`) tracking MTU limits, FCC 400 ms dwell-time limits, and energy ($\text{mJ}$).
 - [x] **Hutter Total-Cost Amortization (`simulation.py` / `amortize`):** Implemented `benchmark_hutter_amortization` and `benchmark_short_telemetry_frames` to measure total system cost (`model_footprint_bytes + cumulative_wire_bytes`) and exact break-even message counts against raw transmission and `zlib_per_message`.
 - [x] **Documentation (`README.md`):** Documented the information-theoretic critique, predictive coding architecture, LoRaWAN US915 DR1 benchmark results, and CLI quickstart workflows.
 
@@ -194,28 +196,21 @@ The following concepts from the original hypothesis were investigated, simulated
   3. **`LXMF` Store-and-Forward Payload Wrapper:** Embed self-contained predictive frames (`state_reset=True`) inside `LXMF.LXMessage` fields for intermittent multi-hop LoRa/satellite relays where both endpoints hold shared model weights or pruned n-gram tables.
   4. **Offline Loopback & Mock `RNS` Test Suite (`tests/test_reticulum_transport.py`):** Verify end-to-end framing, MTU enforcement, proof-triggered context updates, and packet-loss fallback without requiring physical radio hardware in CI.
 
-### Task 2: Cross-Packet $K$-of-$N$ Systematic Erasure Coding (`fec.py` & `protocol.py`)
+### Task 2: Cross-Packet $K$-of-$N$ Systematic Erasure Coding (`fec.py`, `protocol.py` & `test_file_similarity.py`)
 - **Objective:** Protect multi-fragment compressed streams (`FLAG_STREAM_FRAGMENT`) against whole-packet drops—critical for ultra-low-MTU links such as LoRaWAN US915 DR0 (`11 B` MTU, where a 37.9 B stream spans 4 packets) or lossy multi-hop `RNode` mesh links.
 - **Scope & Deliverables:**
-  1. **$\text{GF}(2^8)$ Systematic Erasure Encoder/Decoder (`fec.py`):** Encode $K$ equal-length compressed fragments into $N = K + M$ packets ($K$ original data fragments + $M$ parity fragments) using Cauchy or Vandermonde matrices over $\text{GF}(2^8)$.
-  2. **Protocol & CLI Integration (`protocol.py` & `test_file_similarity.py`):** Add `--erasure-parity` (`fec_packets`) to `fragment_payload`, `simulate_packet_transfer`, and the `channel` CLI subcommand so the receiver reconstructs the full compressed bitstream from any $K$ surviving packets without uplink ARQ retries.
+  1. **$\text{GF}(2^8)$ Systematic Erasure Encoder/Decoder (`fec.py`):** Encode $K$ equal-length compressed fragments into $N = K + M$ packets ($K$ original data fragments + $M$ parity fragments) using Cauchy matrices over $\text{GF}(2^8)$.
+  2. **Protocol & CLI Integration (`protocol.py` & `test_file_similarity.py`):** Wire `encode_erasure_burst` / `decode_erasure_burst` and `--erasure-parity` into `simulate_packet_transfer` and the `channel` CLI subcommand so the receiver reconstructs the full compressed bitstream from any $K$ surviving packets without uplink ARQ retries.
   3. **Verification (`tests/test_fec_erasure.py`):** Validate recovery across arbitrary $M$-packet drop patterns at 11-byte and 53-byte MTUs.
 
-### Task 3: Embedded C99 & `no_std` Rust Static N-Gram + rANS Codec (`export_embedded.py`)
-- **Objective:** Enable constrained end nodes (STM32 / ESP32-S3 + SX1262) that cannot run Python or multi-billion-parameter LLMs to compress uplink telemetry at **35.5 B/frame** using pre-warmed, pruned n-gram tables (`ngram_pruned_m2`, `5,184 B` Flash footprint).
-- **Scope & Deliverables:**
-  1. **Static Table Compiler (`export_embedded.py`):** Serialize a pruned `NGramContextModel` into flat, zero-allocation C99 `const` lookup arrays (and an equivalent `no_std` Rust module) with deterministic binary-search context lookup.
-  2. **Standalone Integer-Only rANS & Compact Framer (`embedded/langent_rans.h`, `embedded/langent_rans.c`):** Implement `quantize_cdf`, `RANSEncoder`, `RANSDecoder`, and the 2-byte compact LoRaWAN header (`[flags, seq]`) in pure C99 using only `uint32_t`/`uint16_t`/`uint8_t` arithmetic (`malloc`-free).
-  3. **Bit-Exact Cross-Language Test Harness (`tests/test_embedded_parity.py`):** Compile the C99 reference via `gcc`/`clang` (when available in CI) and assert byte-for-byte identical compressed output against `protocol.py` across 100 telemetry test vectors.
-
-### Task 4: Proof/ACK-Synchronized Rolling Context Window & `llama.cpp` Slot Pinning (`llm_predictor.py` & `protocol.py`)
+### Task 3: Proof/ACK-Synchronized Rolling Context Window & `llama.cpp` Slot Pinning (`llm_predictor.py` & `protocol.py`)
 - **Objective:** Exploit frame-to-frame temporal correlation across sequential telemetry readings (`alt_m`, `temp_c`, `batt_v`, coordinates) without risking desynchronization when an uplink packet is lost.
 - **Scope & Deliverables:**
   1. **Confirmed-History Context Keying:** Key the shared predictor's dynamic context prefix off the last confirmed LoRaWAN `FCnt` ACK or Reticulum `RNS.PacketReceipt` proof (tracked via a 1-byte context epoch ID). When frame $N - 1$ is confirmed delivered, both endpoints prepend frame $N - 1$ to the static schema prefix when coding frame $N$; on a missed ACK/proof, both fall back deterministically to the static schema prefix alone.
   2. **Explicit KV-Cache Slot Pinning (`llm_predictor.py`):** Add `--llm-slot` and pass `"cache_prompt": True` / `"id_slot"` in `llama.cpp` `/completion` payloads so concurrent telemetry streams never evict each other's cached schema prefix.
   3. **Benchmark & Verification:** Measure bits/byte reduction on time-series telemetry trajectories with simulated 10–20% packet loss.
-
-### Task 5: LoRaWAN & `RNode` Regional ADR / Time-on-Air / Energy Profiler (`simulation.py`)
+  4. 
+### Task 4: LoRaWAN & `RNode` Regional ADR / Time-on-Air / Energy Profiler (`simulation.py`)
 - **Objective:** Ground wireless benchmarks in physical radio constraints (symbol airtime, FCC dwell time, and SX1262 battery energy) rather than raw byte counts alone.
 - **Scope & Deliverables:**
   1. **Regional & Modulation Presets:** Add `--lora-region` (`US915`, `EU868`), `--dr` (`DR0`–`DR4`), and Reticulum `RNode` (`SF`, `BW`, `CR`) profiles that automatically configure `max_packet_size`.
