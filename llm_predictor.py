@@ -25,7 +25,7 @@ DEFAULT_LLM_HOST = "127.0.0.1"
 DEFAULT_LLM_PORT = 8080
 DEFAULT_TOP_LOGPROBS = 64
 DEFAULT_CONTEXT_WINDOW = 512
-DEFAULT_TIMEOUT_SEC = 10.0
+DEFAULT_TIMEOUT_SEC = 60.0
 
 # Fixed-point integer approximation of 2^(-x / 1024) scaled by 2^16 for x in [0, 1023]
 # Used to convert quantized log-probabilities into integer frequencies without float drift.
@@ -273,9 +273,9 @@ class NetworkLogitClient:
             return out
 
         return {}
-def _resolve_model_name(self) -> str:
-        """Auto-discover the first loaded model ID from /v1/models if left at default."""
-        if self.model_name != "local-model":
+    def _resolve_model_name(self) -> str:
+        """Auto-discover the first non-empty loaded model ID from /v1/models."""
+        if self.model_name and self.model_name != "local-model":
             return self.model_name
         models_url = f"http://{self.host}:{self.port}/v1/models"
         headers = {}
@@ -285,14 +285,25 @@ def _resolve_model_name(self) -> str:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-            data = body.get("data")
-            if isinstance(data, list) and data and isinstance(data[0], dict) and "id" in data[0]:
-                self.model_name = str(data[0]["id"])
+            candidates = []
+            if isinstance(body.get("data"), list):
+                candidates.extend(body["data"])
+            if isinstance(body.get("models"), list):
+                candidates.extend(body["models"])
+            for entry in candidates:
+                if not isinstance(entry, dict):
+                    continue
+                for key in ("id", "name", "model"):
+                    val = entry.get(key)
+                    if isinstance(val, str) and val.strip():
+                        self.model_name = val.strip()
+                        return self.model_name
         except Exception:
-            pass  # Fall back to "local-model" if /v1/models is unavailable
+            pass
+        self.model_name = "local-model"
         return self.model_name
 
-def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
+    def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
         """
         Query the configured host:port for top-K next-token log-probabilities.
         Returns a mapping of `{token_string: logprob}`.
