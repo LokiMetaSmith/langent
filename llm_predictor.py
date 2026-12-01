@@ -320,6 +320,31 @@ def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
                 "logprobs": self.top_k,
             }
 
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise ConnectionError(
+                f"Failed to query LLM logit endpoint at {self.url}: {exc} ({err_detail})"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise ConnectionError(
+                f"Failed to query LLM logit endpoint at {self.url}: {exc}"
+            ) from exc
+
+        return self._parse_response(body)
+
 class LLMPredictiveModel(BasePredictiveModel):
     """
     Deterministic byte-level `PredictiveModel` backed by a local or remote LLM
