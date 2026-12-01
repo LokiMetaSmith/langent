@@ -601,14 +601,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Packet corruption probability (default: 0.0)",
     )
     channel_parser.add_argument(
-        "--max-packet-size",
-        "--packet-size",
-        dest="max_packet_size",
-        type=int,
-        default=1400,
-        help="Maximum raw payload bytes per packet (default: 1400)",
-    )
-    channel_parser.add_argument(
         "--no-arithmetic",
         action="store_true",
         help="Send raw uncoded bytes instead of arithmetic-coded packets",
@@ -726,34 +718,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 footprint_bytes=args.llm_footprint,
             )
             extra_models.append(("llm_subword", llm_tok_model, args.llm_footprint))
+
         if args.telemetry_frames:
             report = benchmark_short_telemetry_frames(
-                num_frames=max(1, args.repeats),
-                min_count=max(2, args.min_count),
+                num_frames=args.repeats,
+                min_count=args.min_count,
                 coder=args.coder,
                 extra_models=extra_models or None,
+                max_packet_size=args.max_packet_size,
+                compact_lorawan=args.compact_lorawan,
+                compress_before_fragment=args.compact_lorawan,
             )
-            avg_msg_size = report["total_raw_bytes"] // report["message_count"]
         else:
             with open(args.target, "rb") as tf:
-                msg = tf.read()
+                target_bytes = tf.read()
             prior_bytes = b""
             if args.prior_file:
                 with open(args.prior_file, "rb") as pf:
                     prior_bytes = pf.read()
-
-            messages = [msg] * max(1, args.repeats)
-            amort_kwargs = {
-                "prior_corpus": prior_bytes or None,
-                "coder": args.coder,
-                "extra_models": extra_models or None,
-            }
-            if "min_count" in inspect.signature(benchmark_hutter_amortization).parameters:
-                amort_kwargs["min_count"] = args.min_count
-
-            report = benchmark_hutter_amortization(messages, **amort_kwargs)  # type: ignore[arg-type]
-            avg_msg_size = len(msg)
-
+            report = benchmark_hutter_amortization(
+                [target_bytes] * args.repeats,
+                prior_corpus=prior_bytes or None,
+                coder=args.coder,
+                max_packet_size=args.max_packet_size,
+                min_count=args.min_count,
+                extra_models=extra_models or None,
+                compact_lorawan=args.compact_lorawan,
+                compress_before_fragment=args.compact_lorawan,
+            )
+        avg_msg_size = (
+            int(report["total_raw_bytes"]) // int(report["message_count"])
+            if int(report["message_count"]) > 0
+            else 0
+        )
         print("=== Hutter Total-Cost Amortization Report ===")
         print(
             f"Messages: {report['message_count']} | "
@@ -953,12 +950,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             drop_rate=args.drop_rate,
             corruption_rate=args.corruption_rate,
             max_packet_size=args.max_packet_size,
-            use_arithmetic_coding=not args.raw,
-            encoder_model=enc_model,
-            decoder_model=dec_model,
+            use_arithmetic_coding=not args.no_arithmetic,
+            encoder_model=enc_model,  # type: ignore[arg-type]
+            decoder_model=dec_model,  # type: ignore[arg-type]
             seed=args.seed,
             coder=args.coder,
-            reset_model_per_packet=not args.sliding_window,
+            reset_model_per_packet=(args.keyframe_interval == 0),
             keyframe_interval=args.keyframe_interval,
             fec_nsym=args.fec_nsym,
             is_token_stream=use_tokens,
@@ -966,7 +963,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             compress_before_fragment=args.compact_lorawan,
         )
         print("=== Lossy Wireless Channel Simulation Report ===")
-        for k, v in res.items():
+        for k, v in metrics.items():
             print(f"  {k}: {v}")
         return 0
 
