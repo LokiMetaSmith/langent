@@ -587,11 +587,11 @@ def run_predictive_simulation(
     Executes an end-to-end predictive arithmetic coding transmission between Alice and Bob.
 
     Measures:
-    - `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
-    - `compression_ratio`: Compressed payload bytes / raw bytes.
-    - `wire_compression_ratio`: Total framed wire bytes (with headers + CRC32) / raw bytes.
-    - `encode_time_sec` & `decode_time_sec`: Compute time traded for bandwidth savings.
-    - `verified`: Exact lossless round-trip verification.
+- `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
+- `compression_ratio`: Compressed payload bytes / raw bytes.
+- `wire_compression_ratio`: Total framed wire bytes (with headers + CRC32) / raw bytes.
+- `encode_time_sec` & `decode_time_sec`: Compute time traded for bandwidth savings.
+- `verified`: Exact lossless round-trip verification.
     """
     enc_model = encoder_model if encoder_model is not None else OnlineContextModel()
     dec_model = decoder_model if decoder_model is not None else OnlineContextModel()
@@ -748,13 +748,16 @@ def benchmark_hutter_amortization(
     extra_models: Optional[
         Sequence[Tuple[str, Union[PredictiveModel, TokenPredictiveModel], Optional[int]]]
     ] = None,
+    compact_lorawan: bool = False,
+    compress_before_fragment: bool = True,
 ) -> Dict[str, object]:
     """
     Evaluate total amortized system cost (model_footprint_bytes + cumulative_wire_bytes)
     across a multi-message session (Hutter Prize accounting principle).
 
     Supports byte-level `PredictiveModel` and subword BPE `TokenPredictiveModel`
-    (`FLAG_TOKEN_STREAM`) instances in `extra_models`.
+    (`FLAG_TOKEN_STREAM`) instances in `extra_models`, as well as 2-byte compact
+    LoRaWAN framing (`compact_lorawan=True`) and compress-before-fragment MTU slicing.
     """
     if coder not in CODERS:
         raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
@@ -818,6 +821,8 @@ def benchmark_hutter_amortization(
                     max_payload_per_packet=max_packet_size,
                     use_arithmetic_coding=False,
                     start_seq=idx * 1024,
+                    compact_lorawan=compact_lorawan,
+                    compress_before_fragment=compress_before_fragment,
                 )
             elif name == "zlib_per_message":
                 compressed_msg = zlib.compress(msg, level=6)
@@ -826,6 +831,8 @@ def benchmark_hutter_amortization(
                     max_payload_per_packet=max_packet_size,
                     use_arithmetic_coding=False,
                     start_seq=idx * 1024,
+                    compact_lorawan=compact_lorawan,
+                    compress_before_fragment=compress_before_fragment,
                 )
             else:
                 assert model is not None
@@ -849,9 +856,11 @@ def benchmark_hutter_amortization(
                         coder=coder,
                         keyframe_interval=keyframe_interval,
                         start_seq=idx * 1024,
+                        compact_lorawan=compact_lorawan,
+                        compress_before_fragment=compress_before_fragment,
                     )
 
-            msg_wire = sum(len(p.serialize()) for p in pkts)
+            msg_wire = sum(len(p.serialize(compact=compact_lorawan)) for p in pkts)
             running_wire += msg_wire
             cum_wire.append(running_wire)
             cum_total.append(footprint + running_wire)
@@ -901,6 +910,9 @@ def benchmark_short_telemetry_frames(
     extra_models: Optional[
         Sequence[Tuple[str, Union[PredictiveModel, TokenPredictiveModel], Optional[int]]]
     ] = None,
+    max_packet_size: int = DEFAULT_MAX_PACKET_SIZE,
+    compact_lorawan: bool = False,
+    compress_before_fragment: bool = True,
 ) -> Dict[str, object]:
     """
     Generate realistic ~256-byte structured JSON telemetry frames and benchmark
@@ -935,9 +947,13 @@ def benchmark_short_telemetry_frames(
         frames,
         prior_corpus=prior_corpus,
         coder=coder,
+        max_packet_size=max_packet_size,
         min_count=min_count,
         extra_models=extra_models,
+        compact_lorawan=compact_lorawan,
+        compress_before_fragment=compress_before_fragment,
     )
+
 
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
