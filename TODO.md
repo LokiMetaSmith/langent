@@ -1,6 +1,3 @@
-Here is the updated `TODO.md`, recording the architectural pivot to predictive arithmetic coding and shared context caching under **Completed Tasks**, retiring the refuted uniform-entropy dictionary and raw RF noise items, and aligning the **Future Roadmap** with finite-precision predictive wireless transport:
-
-```markdown
 # Langent Project Roadmap & TODO
 
 ## Completed Tasks
@@ -26,8 +23,32 @@ Here is the updated `TODO.md`, recording the architectural pivot to predictive a
 - [ ] **Hutter-Style Total Footprint Accounting:** Extend `compare_transmission_strategies` in `simulation.py` to report total amortized system cost (`compressed_wire_bytes + serialized_model_bytes`) across multi-message sessions.
 - [ ] **Sliding-Window Cross-Packet Context Synchronization:** Support optional multi-packet model state carryover (`state_reset=False`) paired with ACK/NACK retransmission framing when operating over semi-reliable links.
 
-## Deprecated / Refuted Approaches
-- ~~GPU/C-extension acceleration for multi-gigabyte uniform-entropy dictionary indexing~~ (Refuted by Shannon's source coding theorem: uniform random pools yield $\mathcal{O}(2^N)$ search complexity and negative compression).
-- ~~Direct SDR (Software Defined Radio) raw I/Q environmental noise capture as a shared pad~~ (Refuted by physical receiver thermal/quantum divergence; RF hardware is used solely as the transport medium for compressed residual packets).
+The next high-leverage additions fall into four categories that turn Langent from a working simulation into a realistic wireless protocol prototype:
 
-```
+### 1. Real Predictive Power (Pushing Under 1–2 Bits/Byte)
+
+Right now `NGramContextModel` looks back 4 bytes, which gets structured text down to ~2.5–3.5 bits/byte. To reach the sub-1-bit/byte regime demonstrated in the 3Blue1Brown video:
+
+* **Local Neural / LLM Predictor Plugin (`llm_predictor.py`):** Implement a `PredictiveModel` wrapper around a local `llama.cpp` server (or quantized PyTorch/ONNX byte/subword model) that fetches raw next-token logits, converts them via deterministic softmax + fixed-point integer quantization (`16-bit` CDF), and feeds `ArithmeticEncoder`.
+* **Token-Level Vocabulary Support:** `FLAG_TOKEN_STREAM` is already defined in `protocol.py`'s header flags, so wiring BPE/subword token IDs (e.g., 32k–128k vocabulary) instead of raw `0..255` bytes lets a small local model compress whole words and phrases in a single arithmetic step.
+
+### 2. True Wireless Link Resilience (Beyond Drop Detection)
+
+Currently, `LossyWirelessChannel` drops a frame on any single flipped bit because CRC32 rejects the whole packet:
+
+* **Reed-Solomon Forward Error Correction (FEC):** Add an optional parity trailer (e.g., `reedsolo` or a pure-Python GF(256) RS block) to `Packet.serialize()` / `deserialize()` so random RF bit errors (`corruption_rate > 0`) are repaired *before* CRC32 validation and arithmetic decoding.
+* **Sliding-Window State Carryover with ACK/NACK:** Add a stateful session mode (`state_reset=False`) where `NGramContextModel` or `OnlineContextModel` keeps adapting across packets, falling back to a `state_reset=True` keyframe packet whenever the receiver signals a dropped sequence number.
+
+### 3. Honest Total-Cost Accounting (The Hutter Prize Metric)
+
+As highlighted in the video, compressing a 10 KB file down to 1 KB using a 500 MB model only wins if the model is amortized across many transmissions:
+
+* **Session Amortization Benchmark in `simulation.py`:** Add a multi-packet streaming benchmark that tracks cumulative wire bytes + `model_footprint_bytes()` over $N$ messages (e.g., 10, 100, 10,000 telemetry frames), calculating the exact **break-even transmission count** where the predictive model beats `zlib`/`zstd` and raw transmission.
+
+### 4. Faster Entropy Coding (`rANS`)
+
+* **Range Asymmetric Numeral Systems (`RANSEncoder` / `RANSDecoder`):** Implement Duda's single-integer-state rANS coder in `protocol.py` alongside `ArithmeticEncoder`, and benchmark throughput (MB/s) against the 32-bit interval coder.
+
+---
+
+**Recommended Next Step:** Build **`llm_predictor.py`** (connecting a local quantized model's deterministic integer-quantized logits into `ArithmeticEncoder` + `FLAG_TOKEN_STREAM`) or add **Reed-Solomon FEC + multi-message Hutter amortization** to `protocol.py` and `simulation.py`. Which direction do you want to tackle next?
