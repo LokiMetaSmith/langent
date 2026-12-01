@@ -856,7 +856,23 @@ class Packet:
             compact_header=False,
             is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
         )
+        
+def _max_frame_bytes_for_fec(max_wire_bytes: int, fec_nsym: int) -> int:
+    """
+    Compute the maximum pre-FEC serialized frame size (in bytes) whose Reed-Solomon
+    encoded output will not exceed `max_wire_bytes` (255-byte RS codeword blocks).
+    """
+    if fec_nsym <= 0:
+        return max_wire_bytes
+    if fec_nsym >= 255:
+        raise ValueError(f"fec_nsym must be < 255, got {fec_nsym}")
 
+    data_per_block = 255 - fec_nsym
+    full_blocks = max_wire_bytes // 255
+    rem_wire = max_wire_bytes % 255
+    rem_data = max(0, rem_wire - fec_nsym)
+    return full_blocks * data_per_block + rem_data
+    
 def fragment_payload(
     payload: bytes,
     max_payload_per_packet: int = DEFAULT_MAX_PACKET_SIZE,
@@ -869,6 +885,7 @@ def fragment_payload(
     start_seq: int = 0,
     compact_lorawan: bool = False,
     compress_before_fragment: bool = False,
+    fec_nsym: int = 0,
 ) -> List[Packet]:
     """
     Encode and fragment a payload into MTU-bounded Packet objects.
@@ -881,12 +898,15 @@ def fragment_payload(
       and `keyframe_interval`).
     - `compact_lorawan=True`: uses the 2-byte compact LoRaWAN header (`[flags, seq]`)
       instead of the 18-byte standalone header.
+    - `fec_nsym`: reserves Reed-Solomon parity bytes so FEC-encoded frames stay within
+      `max_payload_per_packet`.
     """
     if coder not in CODERS:
         raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
     use_rans = use_arithmetic_coding and coder == CODER_RANS
     hdr_size = COMPACT_HEADER_SIZE if compact_lorawan else HEADER_SIZE
-    wire_budget = max(1, max_payload_per_packet - hdr_size)
+    max_serialized_bytes = _max_frame_bytes_for_fec(max_payload_per_packet, fec_nsym)
+    wire_budget = max(1, max_serialized_bytes - hdr_size)
 
     if not payload:
         return [
@@ -951,13 +971,14 @@ def fragment_payload(
         return packets
 
     # Per-chunk independent compression mode
+    chunk_step = wire_budget if fec_nsym > 0 else max_payload_per_packet
     packets = []
     total_len = len(payload)
     seq = start_seq
 
-    for offset in range(0, total_len, max_payload_per_packet):
-        raw_chunk = payload[offset : offset + max_payload_per_packet]
-        is_last = (offset + max_payload_per_packet) >= total_len
+    for offset in range(0, total_len, chunk_step):
+        raw_chunk = payload[offset : offset + chunk_step]
+        is_last = (offset + chunk_step) >= total_len
 
         index = seq - start_seq
         is_keyframe = (
@@ -1175,6 +1196,7 @@ def simulate_packet_transfer(
         keyframe_interval=keyframe_interval,
         compact_lorawan=compact_lorawan,
         compress_before_fragment=compress_before_fragment,
+        fec_nsym=fec_nsym,
     )
     raw_frames = [pkt.serialize(compact=compact_lorawan) for pkt in packets]
     wire_frames = (
