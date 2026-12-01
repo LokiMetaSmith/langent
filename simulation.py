@@ -14,11 +14,15 @@ import os
 import random
 import struct
 import time
+import zlib
 from typing import BinaryIO, Dict, List, Optional, Tuple, Union
 
 from cdc import SharedContextCache, encode_cdc_packets
 from protocol import (
+    AdaptiveByteModel,
     BasePredictiveModel,
+    CODER_ARITHMETIC,
+    CODERS,
     DEFAULT_MAX_PACKET_SIZE,
     DEFAULT_MAX_TOTAL,
     DEFAULT_STEP_WEIGHT,
@@ -649,6 +653,174 @@ def compare_transmission_strategies(
         "predictive_arithmetic_cdc": predictive_metrics,
     }
 
+# ---------------------------------------------------------------------------
+# 3. Hutter Total-Cost Amortization Benchmark
+# ---------------------------------------------------------------------------
+
+
+def _first_sustained_breakeven(
+    strategy_costs: Sequence[int], baseline_costs: Sequence[int]
+) -> Optional[int]:
+    """
+    Return the 1-based message index N* from which `strategy_costs[i] <= baseline_costs[i]`
+    holds for all remaining messages i >= N* - 1, or None if never achieved.
+    """
+    n = len(strategy_costs)
+    for start in range(n):
+        if all(strategy_costs[j] <= baseline_costs[j] for j in range(start, n)):
+            return start + 1
+    return None
+
+
+def benchmark_hutter_amortization(
+    messages: Sequence[bytes],
+    prior_corpus: Optional[bytes] = None,
+    coder: str = CODER_ARITHMETIC,
+    use_cdc: bool = False,
+    max_packet_size: int = DEFAULT_MAX_PACKET_SIZE,
+    reset_model_per_packet: bool = True,
+    keyframe_interval: int = 0,
+    extra_models: Optional[Sequence[Tuple[str, PredictiveModel, Optional[int]]]] = None,
+) -> Dict[str, object]:
+    """
+    Evaluate total amortized system cost (model_footprint_bytes + cumulative_wire_bytes)
+    across a multi-message session (Hutter Prize accounting principle).
+
+    Compares:
+      1. `raw_framed`: Uncoded framed packets (0 B model footprint).
+      2. `zlib_per_message`: Standard per-message zlib level-6 framed packets (0 B model footprint).
+      3. `ngram_zero_prior`: Cold-start Order-4 NGramContextModel (0 B serialized prior).
+      4. `ngram_prewarmed`: Corpus-warmed NGramContextModel (charged `model_footprint_bytes()`).
+      5. `context_prewarmed`: Corpus-warmed Order-1 OnlineContextModel (charged 131,072 B).
+      6. Any custom `(name, model, explicit_footprint_override)` tuples in `extra_models`.
+
+    Returns:
+        Dictionary containing `message_count`, `total_raw_bytes`, and per-strategy
+        summaries with cumulative trajectories and `break_even_vs_raw` / `break_even_vs_zlib`.
+    """
+    if coder not in CODERS:
+        raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
+    if not messages:
+        raise ValueError("`messages` must contain at least one byte payload")
+
+    # Build candidate predictive strategies: (name, model, footprint_bytes)
+    strategies: List[Tuple[str, Optional[PredictiveModel], int]] = [
+        ("raw_framed", None, 0),
+        ("zlib_per_message", None, 0),
+        ("ngram_zero_prior", NGramContextModel(), 0),
+    ]
+
+    if prior_corpus:
+        warm_ngram = NGramContextModel.from_corpus(prior_corpus)
+        strategies.append(("ngram_prewarmed", warm_ngram, warm_ngram.model_footprint_bytes()))
+
+        warm_ctx = OnlineContextModel.from_corpus(prior_corpus)
+        strategies.append(("context_prewarmed", warm_ctx, warm_ctx.model_footprint_bytes()))
+
+    if extra_models:
+        for name, model, override_bytes in extra_models:
+            footprint = (
+                override_bytes
+                if override_bytes is not None
+                else (
+                    model.model_footprint_bytes()
+                    if hasattr(model, "model_footprint_bytes")
+                    else 0
+                )
+            )
+            strategies.append((name, model, footprint))
+
+    cum_raw: List[int] = []
+    running_raw = 0
+    for msg in messages:
+        running_raw += len(msg)
+        cum_raw.append(running_raw)
+
+    results: Dict[str, Dict[str, object]] = {}
+
+    for name, model, footprint in strategies:
+        cum_wire: List[int] = []
+        cum_total: List[int] = []
+        running_wire = 0
+
+        for idx, msg in enumerate(messages):
+            if name == "raw_framed":
+                pkts = fragment_payload(
+                    msg,
+                    max_payload_per_packet=max_packet_size,
+                    use_arithmetic_coding=False,
+                    start_seq=idx * 1024,
+                )
+            elif name == "zlib_per_message":
+                compressed_msg = zlib.compress(msg, level=6)
+                pkts = fragment_payload(
+                    compressed_msg,
+                    max_payload_per_packet=max_packet_size,
+                    use_arithmetic_coding=False,
+                    start_seq=idx * 1024,
+                )
+            else:
+                assert model is not None
+                if use_cdc:
+                    pkts, _ = encode_cdc_packets(
+                        msg,
+                        model=model,
+                        max_size=max_packet_size,
+                        start_seq=idx * 1024,
+                    )
+                else:
+                    pkts = fragment_payload(
+                        msg,
+                        max_payload_per_packet=max_packet_size,
+                        use_arithmetic_coding=True,
+                        model=model,
+                        reset_model_per_packet=reset_model_per_packet,
+                        coder=coder,
+                        keyframe_interval=keyframe_interval,
+                        start_seq=idx * 1024,
+                    )
+
+            msg_wire = sum(len(p.serialize()) for p in pkts)
+            running_wire += msg_wire
+            cum_wire.append(running_wire)
+            cum_total.append(footprint + running_wire)
+
+        final_raw = cum_raw[-1]
+        final_wire = cum_wire[-1]
+        final_total = cum_total[-1]
+        steady_bpb = (final_wire * 8.0 / final_raw) if final_raw > 0 else 0.0
+        amortized_bpb = (final_total * 8.0 / final_raw) if final_raw > 0 else 0.0
+
+        results[name] = {
+            "model_footprint_bytes": footprint,
+            "cumulative_wire_bytes": cum_wire,
+            "cumulative_total_cost_bytes": cum_total,
+            "final_wire_bytes": final_wire,
+            "final_total_cost_bytes": final_total,
+            "steady_state_bits_per_byte": round(steady_bpb, 4),
+            "amortized_bits_per_byte": round(amortized_bpb, 4),
+            "break_even_vs_raw": None,
+            "break_even_vs_zlib": None,
+        }
+
+    raw_costs: Sequence[int] = results["raw_framed"]["cumulative_total_cost_bytes"]  # type: ignore[assignment]
+    zlib_costs: Sequence[int] = results["zlib_per_message"]["cumulative_total_cost_bytes"]  # type: ignore[assignment]
+
+    for name, metrics in results.items():
+        costs: Sequence[int] = metrics["cumulative_total_cost_bytes"]  # type: ignore[assignment]
+        metrics["break_even_vs_raw"] = (
+            1 if name == "raw_framed" else _first_sustained_breakeven(costs, raw_costs)
+        )
+        metrics["break_even_vs_zlib"] = (
+            1 if name == "zlib_per_message" else _first_sustained_breakeven(costs, zlib_costs)
+        )
+
+    return {
+        "message_count": len(messages),
+        "total_raw_bytes": cum_raw[-1],
+        "cumulative_raw_bytes": cum_raw,
+        "strategies": results,
+    }
 
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
