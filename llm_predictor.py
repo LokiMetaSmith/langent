@@ -203,6 +203,9 @@ class NetworkLogitClient:
         Query the configured host:port for top-K next-token log-probabilities.
         Returns a mapping of `{token_string: logprob}`.
         """
+        if not prompt:
+            return {}
+
         if self.endpoint_path == "/completion":
             payload = {
                 "prompt": prompt,
@@ -233,13 +236,18 @@ class NetworkLogitClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise ConnectionError(
+                f"Failed to query LLM logit endpoint at {self.url}: {exc} ({err_detail})"
+            ) from exc
         except urllib.error.URLError as exc:
             raise ConnectionError(
                 f"Failed to query LLM logit endpoint at {self.url}: {exc}"
             ) from exc
 
         return self._parse_response(body)
-
+        
     @staticmethod
     def _parse_response(body: dict) -> Dict[str, float]:
         # 1. OpenAI-compatible `/v1/completions` response
