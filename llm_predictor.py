@@ -1,16 +1,18 @@
 """
-llm_predictor.py - Network-Port LLM PredictiveModel Adapter for Langent.
+llm_predictor.py - Network-Port LLM PredictiveModel & TokenPredictiveModel Adapter for Langent.
 
 Connects to a local or remote LLM server over an HTTP network port (supporting
 OpenAI-compatible `/v1/completions` and `llama.cpp` `/completion` endpoints)
 and converts next-token logprobs into deterministic, bit-exact 16-bit integer
-CDFs for `ArithmeticEncoder`/`ArithmeticDecoder` and `RANSEncoder`/`RANSDecoder`.
+CDFs—either byte-by-byte (`LLMPredictiveModel`) or as variable-length subword BPE
+tokens (`LLMTokenPredictiveModel` with `FLAG_TOKEN_STREAM`).
 """
 
 import json
+import math
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Tuple
 
 from protocol import (
     BasePredictiveModel,
@@ -88,7 +90,64 @@ def quantize_logprobs_to_freqs(
     return freqs
 
 
-def _split_utf8_prefix(history: bytes) -> tuple[str, bytes]:
+def quantize_token_logprobs(
+    token_logprobs: Dict[str, float],
+    vocab_size: int = DEFAULT_VOCAB_SIZE,
+    max_total: int = MAX_FREQ,
+) -> Tuple[List[bytes], List[int]]:
+    """
+    Build a deterministic `(tokens, freqs)` table combining top-K multi-byte subwords
+    with a complete 256-byte single-byte lossless fallback alphabet.
+
+    Candidates are sorted deterministically by `(-quantized_millinats, token_bytes)`
+    so identical logprobs produce bit-exact identical symbol indices across hosts.
+    """
+    quantized_subwords: Dict[bytes, int] = {}
+    for tok_str, lp in token_logprobs.items():
+        tok_bytes = tok_str.encode("utf-8")
+        if not tok_bytes:
+            continue
+        lp_q = int(round(lp * 1024.0))
+        if tok_bytes not in quantized_subwords or lp_q > quantized_subwords[tok_bytes]:
+            quantized_subwords[tok_bytes] = lp_q
+
+    ordered_subwords = sorted(
+        quantized_subwords.items(), key=lambda item: (-item[1], item[0])
+    )
+
+    tokens: List[bytes] = []
+    raw_weights: List[int] = []
+    seen = set()
+
+    if ordered_subwords:
+        max_lp = ordered_subwords[0][1]
+        for tok_bytes, lp_q in ordered_subwords:
+            tokens.append(tok_bytes)
+            raw_weights.append(_fixed_exp_neg_millinats(max_lp - lp_q))
+            seen.add(tok_bytes)
+
+    # Append all unseen single-byte fallbacks (0..255) for guaranteed lossless coverage
+    fallback_count = 0
+    for b in range(vocab_size):
+        single = bytes([b])
+        if single not in seen:
+            tokens.append(single)
+            raw_weights.append(0)
+            fallback_count += 1
+
+    num_subwords = len(ordered_subwords)
+    budget = max_total - fallback_count
+    weight_sum = sum(raw_weights[:num_subwords])
+
+    freqs: List[int] = [1] * len(tokens)
+    if num_subwords > 0 and budget > num_subwords and weight_sum > 0:
+        for i in range(num_subwords):
+            freqs[i] = max(1, (raw_weights[i] * budget) // weight_sum)
+
+    return tokens, freqs
+
+
+def _split_utf8_prefix(history: bytes) -> Tuple[str, bytes]:
     """
     Split `history` into (valid_utf8_text, trailing_incomplete_utf8_bytes) so
     multi-byte UTF-8 characters can be predicted byte-by-byte from subword tokens.
@@ -202,7 +261,6 @@ class NetworkLogitClient:
                     if "logprob" in entry:
                         out[str(tok)] = float(entry["logprob"])
                     elif "prob" in entry and entry["prob"] > 0:
-                        import math
                         out[str(tok)] = math.log(float(entry["prob"]))
             return out
 
@@ -308,6 +366,99 @@ class LLMPredictiveModel(BasePredictiveModel):
         self._history.append(symbol)
         if len(self._history) > self._context_window:
             del self._history[0]
+
+    def reset(self) -> None:
+        self._history.clear()
+
+
+class LLMTokenPredictiveModel(BasePredictiveModel):
+    """
+    Subword BPE token-level `TokenPredictiveModel` backed by a local or remote LLM
+    network port (`FLAG_TOKEN_STREAM`).
+
+    Compresses entire multi-byte tokens in a single HTTP logit query instead of
+    querying once per byte, dramatically reducing network round-trips and pushing
+    structured text/JSON below 2 bits/byte.
+    """
+
+    def __init__(
+        self,
+        host: str = DEFAULT_LLM_HOST,
+        port: int = DEFAULT_LLM_PORT,
+        model_name: str = "local-model",
+        top_k: int = DEFAULT_TOP_LOGPROBS,
+        context_window: int = DEFAULT_CONTEXT_WINDOW,
+        api_key: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
+        endpoint_path: str = "/v1/completions",
+        system_prompt: str = "",
+        footprint_bytes: int = 0,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        max_total: int = MAX_FREQ,
+        client: Optional[NetworkLogitClient] = None,
+    ):
+        super().__init__(
+            vocab_size=vocab_size,
+            step_weight=1,
+            max_total=min(max_total, MAX_FREQ),
+        )
+        self._max_total = min(max_total, MAX_FREQ)
+        self._context_window = max(1, context_window)
+        self._system_prompt = system_prompt
+        self._footprint_bytes = footprint_bytes
+        self._history = bytearray()
+        self._table_cache: Dict[bytes, Tuple[List[bytes], List[int]]] = {}
+        self.client = client or NetworkLogitClient(
+            host=host,
+            port=port,
+            model_name=model_name,
+            top_k=top_k,
+            api_key=api_key,
+            timeout=timeout,
+            endpoint_path=endpoint_path,
+        )
+
+    def model_footprint_bytes(self) -> int:
+        return self._footprint_bytes
+
+    def get_token_table(self) -> Tuple[List[bytes], List[int]]:
+        ctx_key = bytes(self._history[-self._context_window :])
+        cached = self._table_cache.get(ctx_key)
+        if cached is not None:
+            return cached
+
+        prompt_body, _ = _split_utf8_prefix(ctx_key)
+        full_prompt = f"{self._system_prompt}{prompt_body}"
+        token_logprobs = self.client.fetch_top_token_logprobs(full_prompt)
+        tokens, freqs = quantize_token_logprobs(
+            token_logprobs, vocab_size=self._vocab_size, max_total=self._max_total
+        )
+
+        cdf = [0] * (len(freqs) + 1)
+        running = 0
+        for i, f in enumerate(freqs):
+            running += f
+            cdf[i + 1] = running
+
+        if len(self._table_cache) >= 4096:
+            self._table_cache.clear()
+        result = (tokens, cdf)
+        self._table_cache[ctx_key] = result
+        return result
+
+    def get_cdf(self) -> List[int]:
+        _, cdf = self.get_token_table()
+        return cdf
+
+    def observe(self, symbol: int) -> None:
+        self._history.append(symbol)
+        if len(self._history) > self._context_window:
+            del self._history[0]
+
+    def observe_bytes(self, token_bytes: bytes) -> None:
+        self._history.extend(token_bytes)
+        if len(self._history) > self._context_window:
+            del self._history[: len(self._history) - self._context_window]
 
     def reset(self) -> None:
         self._history.clear()
