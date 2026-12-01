@@ -1,13 +1,23 @@
 """
-cdc.py - Content-Defined Chunking (CDC) and Entropy Dictionary Deduplication.
+cdc.py - Content-Defined Chunking (CDC) and Sync-Boundary Framing for Langent.
 
 Splits arbitrary binary data into variable-size chunks using a rolling polynomial
-hash boundary (Rabin-style fingerprinting) and evaluates shared chunk overlap
-against entropy pools.
+hash boundary (Rabin-style fingerprinting). In Langent's predictive architecture,
+CDC boundaries serve two functions:
+  1. Shift-resilient resynchronization points for arithmetic-coded packets.
+  2. Exact deduplication against shared structured history/context stores
+     (replacing the ineffective uniform-entropy dictionary lookup).
 """
 
 import hashlib
-from typing import Dict, Generator, List, NamedTuple, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+
+from protocol import (
+    AdaptiveByteModel,
+    Packet,
+    PredictiveModel,
+    arithmetic_encode_bytes,
+)
 
 
 class Chunk(NamedTuple):
@@ -89,6 +99,120 @@ def chunk_data(
     return chunks
 
 
+class SharedContextCache:
+    """
+    Synchronized content-addressed cache of previously seen structured chunks
+    shared between sender and receiver (e.g., prior transmissions or common templates).
+    """
+
+    def __init__(self) -> None:
+        self._chunks: Dict[str, bytes] = {}
+
+    def add_data(
+        self,
+        data: bytes,
+        min_size: int = 64,
+        avg_size: int = 256,
+        max_size: int = 1024,
+        mask: int = 0xFF,
+    ) -> List[Chunk]:
+        chunks = chunk_data(
+            data, min_size=min_size, avg_size=avg_size, max_size=max_size, mask=mask
+        )
+        for c in chunks:
+            self._chunks[c.digest] = c.data
+        return chunks
+
+    def contains(self, digest: str) -> bool:
+        return digest in self._chunks
+
+    def get(self, digest: str) -> Optional[bytes]:
+        return self._chunks.get(digest)
+
+    def __len__(self) -> int:
+        return len(self._chunks)
+
+
+def encode_cdc_packets(
+    payload: bytes,
+    model: Optional[PredictiveModel] = None,
+    context_cache: Optional[SharedContextCache] = None,
+    min_size: int = 64,
+    avg_size: int = 256,
+    max_size: int = 1024,
+    mask: int = 0xFF,
+) -> Tuple[List[Packet], Dict[str, int]]:
+    """
+    Partition `payload` along content-defined boundaries and encode each chunk into an
+    independent, state-reset Packet.
+
+    - If `context_cache` already holds a chunk's SHA-256 digest, emits a compact
+      32-byte raw digest reference packet (`is_arithmetic_coded=False`, `decoded_length=chunk.length`).
+    - Otherwise, resets the predictive model and arithmetic-encodes the chunk into a
+      self-contained packet (`is_arithmetic_coded=True`, `state_reset=True`).
+    """
+    if not payload:
+        return (
+            [
+                Packet(
+                    0,
+                    b"",
+                    decoded_length=0,
+                    is_last=True,
+                    is_arithmetic_coded=True,
+                    state_reset=True,
+                )
+            ],
+            {"total_chunks": 0, "cache_hits": 0, "encoded_chunks": 0},
+        )
+
+    chunks = chunk_data(
+        payload, min_size=min_size, avg_size=avg_size, max_size=max_size, mask=mask
+    )
+    active_model = model if model is not None else AdaptiveByteModel()
+    packets: List[Packet] = []
+
+    cache_hits = 0
+    encoded_chunks = 0
+
+    for seq, chunk in enumerate(chunks):
+        is_last = seq == (len(chunks) - 1)
+
+        if context_cache is not None and context_cache.contains(chunk.digest):
+            cache_hits += 1
+            packets.append(
+                Packet(
+                    seq_num=seq,
+                    payload=bytes.fromhex(chunk.digest),
+                    decoded_length=chunk.length,
+                    is_last=is_last,
+                    is_arithmetic_coded=False,
+                    state_reset=True,
+                )
+            )
+        else:
+            encoded_chunks += 1
+            active_model.reset()
+            wire_payload = arithmetic_encode_bytes(chunk.data, model=active_model)
+            packets.append(
+                Packet(
+                    seq_num=seq,
+                    payload=wire_payload,
+                    decoded_length=chunk.length,
+                    is_last=is_last,
+                    is_arithmetic_coded=True,
+                    state_reset=True,
+                )
+            )
+
+    stats = {
+        "total_chunks": len(chunks),
+        "cache_hits": cache_hits,
+        "encoded_chunks": encoded_chunks,
+    }
+    return packets, stats
+
+
 def evaluate_chunk_overlap(
     payload: bytes,
     entropy: bytes,
@@ -97,8 +221,10 @@ def evaluate_chunk_overlap(
     max_size: int = 1024,
 ) -> Dict[str, object]:
     """
-    Chunks both the payload and the entropy stream, and evaluates dictionary overlap
-    and deduplication hit rate.
+    Baseline diagnostic: chunks both `payload` and a reference stream (`entropy` or
+    prior structured history) to measure exact SHA-256 chunk hit rates.
+    Demonstrates ~0.0 hit rate against uniform noise vs. high hit rates against
+    shared structured state.
     """
     payload_chunks = chunk_data(payload, min_size=min_size, avg_size=avg_size, max_size=max_size)
     entropy_chunks = chunk_data(entropy, min_size=min_size, avg_size=avg_size, max_size=max_size)
