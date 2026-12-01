@@ -26,14 +26,20 @@ class Chunk(NamedTuple):
     digest: str  # SHA-256 hex digest
     data: bytes
 
+DEFAULT_MIN_CHUNK_SIZE = 256
+DEFAULT_AVG_CHUNK_SIZE = 1024
+DEFAULT_MAX_CHUNK_SIZE = 1400
+DEFAULT_CHUNK_MASK = 0x3FF  # 1024-byte average chunk boundary mask (MTU-aligned)
+
 
 def chunk_data(
     data: bytes,
-    min_size: int = 64,
-    avg_size: int = 256,
-    max_size: int = 1024,
-    mask: int = 0xFF,  # 256 average chunk boundary mask
+    min_size: int = DEFAULT_MIN_CHUNK_SIZE,
+    avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
+    max_size: int = DEFAULT_MAX_CHUNK_SIZE,
+    mask: int = DEFAULT_CHUNK_MASK,
 ) -> List[Chunk]:
+
     """
     Partition byte data into variable-sized chunks using a rolling hash boundary.
     """
@@ -111,10 +117,10 @@ class SharedContextCache:
     def add_data(
         self,
         data: bytes,
-        min_size: int = 64,
-        avg_size: int = 256,
-        max_size: int = 1024,
-        mask: int = 0xFF,
+        min_size: int = DEFAULT_MIN_CHUNK_SIZE,
+        avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
+        max_size: int = DEFAULT_MAX_CHUNK_SIZE,
+        mask: int = DEFAULT_CHUNK_MASK,
     ) -> List[Chunk]:
         chunks = chunk_data(
             data, min_size=min_size, avg_size=avg_size, max_size=max_size, mask=mask
@@ -137,10 +143,10 @@ def encode_cdc_packets(
     payload: bytes,
     model: Optional[PredictiveModel] = None,
     context_cache: Optional[SharedContextCache] = None,
-    min_size: int = 64,
-    avg_size: int = 256,
-    max_size: int = 1024,
-    mask: int = 0xFF,
+    min_size: int = DEFAULT_MIN_CHUNK_SIZE,
+    avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
+    max_size: int = DEFAULT_MAX_CHUNK_SIZE,
+    mask: int = DEFAULT_CHUNK_MASK,
 ) -> Tuple[List[Packet], Dict[str, int]]:
     """
     Partition `payload` along content-defined boundaries and encode each chunk into an
@@ -216,9 +222,9 @@ def encode_cdc_packets(
 def evaluate_chunk_overlap(
     payload: bytes,
     entropy: bytes,
-    min_size: int = 64,
-    avg_size: int = 256,
-    max_size: int = 1024,
+    min_size: int = DEFAULT_MIN_CHUNK_SIZE,
+    avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
+    max_size: int = DEFAULT_MAX_CHUNK_SIZE,
 ) -> Dict[str, object]:
     """
     Baseline diagnostic: chunks both `payload` and a reference stream (`entropy` or
