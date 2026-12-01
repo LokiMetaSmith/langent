@@ -199,3 +199,104 @@ def test_rans_coder_roundtrip_and_compression():
     assert [p.state_reset for p in packets] == [True, False, True, False, True, False]
     assert all(p.is_rans for p in packets)
     assert reassemble_packets(packets) == structured
+def test_compact_lorawan_header_and_stream_fragmentation():
+    from protocol import (
+        CODER_RANS,
+        COMPACT_HEADER_SIZE,
+        FLAG_COMPACT_HEADER,
+        FLAG_STREAM_FRAGMENT,
+        AdaptiveByteModel,
+        Packet,
+        fragment_payload,
+        reassemble_packets,
+        simulate_packet_transfer,
+    )
+
+    payload = (
+        b'{"node":"strat-01","seq":2048,"alt_m":24512.4,"temp_c":-53.8,'
+        b'"batt_v":16.2,"gps_fix":3,"gnss_sats":12,"link":"915MHz","status":"NOMINAL"}\n'
+    ) * 4
+
+    # Compress whole stream first, then fragment into 53-byte LoRaWAN DR1 frames
+    packets = fragment_payload(
+        payload,
+        max_payload_per_packet=53,
+        use_arithmetic_coding=True,
+        model=AdaptiveByteModel(),
+        reset_model_per_packet=True,
+        coder=CODER_RANS,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+    )
+
+    assert len(packets) >= 1
+    assert packets[0].compact_header is True
+    assert packets[0].flags & FLAG_COMPACT_HEADER
+    if len(packets) > 1:
+        assert all(p.is_stream_fragment for p in packets)
+        assert all(p.flags & FLAG_STREAM_FRAGMENT for p in packets)
+
+    # Every serialized frame uses the 2-byte compact header and fits within 53 B MTU
+    raw_frames = [pkt.serialize(compact=True) for pkt in packets]
+    for pkt, frame in zip(packets, raw_frames):
+        assert len(frame) == COMPACT_HEADER_SIZE + len(pkt.payload)
+        assert len(frame) <= 53
+
+    # Deserialize and verify lossless round-trip reconstruction
+    deserialized = [
+        Packet.deserialize(
+            frame,
+            compact=True,
+            decoded_length=(len(payload) if i == 0 else None),
+        )
+        for i, frame in enumerate(raw_frames)
+    ]
+    recovered = reassemble_packets(
+        deserialized,
+        model=AdaptiveByteModel(),
+        decoded_length=len(payload),
+    )
+    assert recovered == payload
+
+    # End-to-end channel simulation with compact LoRaWAN framing at 53-byte MTU
+    sim = simulate_packet_transfer(
+        payload,
+        drop_rate=0.0,
+        corruption_rate=0.0,
+        max_packet_size=53,
+        use_arithmetic_coding=True,
+        encoder_model=AdaptiveByteModel(),
+        decoder_model=AdaptiveByteModel(),
+        coder=CODER_RANS,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+    )
+    assert sim["reconstructed_successfully"] is True
+    assert sim["recovered_payload_bytes"] == len(payload)
+    assert sim["total_wire_bytes"] == sum(len(f) for f in raw_frames)
+    assert sim["bits_per_input_byte"] < 8.0
+
+
+def test_compact_lorawan_packet_drop_prevents_partial_corrupt_decode():
+    from protocol import CODER_RANS, AdaptiveByteModel, simulate_packet_transfer
+
+    # Multi-fragment stream under 50% drop rate must fail cleanly rather than corrupt
+    payload = b"LoRaWAN_DR1_multi_fragment_stream_payload_" * 16
+    sim = simulate_packet_transfer(
+        payload,
+        drop_rate=0.5,
+        corruption_rate=0.0,
+        max_packet_size=32,
+        use_arithmetic_coding=True,
+        encoder_model=AdaptiveByteModel(),
+        decoder_model=AdaptiveByteModel(),
+        seed=7,
+        coder=CODER_RANS,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+    )
+    assert sim["total_packets"] > 1
+    assert sim["packets_dropped"] > 0
+    assert sim["reconstructed_successfully"] is False
+    assert sim["recovered_payload_bytes"] == 0
+
