@@ -21,7 +21,7 @@ echo "============================================================"
 echo "3. Running CLI End-to-End Simulations on README.md"
 echo "============================================================"
 echo "--- [A] Predictive Arithmetic Coding vs. Legacy Entropy Pointers ---"
-python3 test_file_similarity.py predict -t README.md --model context --compare-legacy
+python3 test_file_similarity.py predict -t README.md --model ngram --compare-legacy
 
 echo ""
 echo "--- [B] Predictive Residual Entropy Collapse (R = M ^ M_hat) ---"
@@ -42,3 +42,7 @@ python3 test_file_similarity.py channel -t README.md --coder rans --keyframe-int
 echo ""
 echo "--- [F] Reed-Solomon FEC Recovery (50% Packet Corruption, RS nsym=8) ---"
 python3 test_file_similarity.py channel -t README.md --coder rans --corruption-rate 0.5 --fec-nsym 8 --seed 42
+
+echo ""
+echo "--- [G] Pre-Warmed Base Prior + rANS + Reed-Solomon FEC ---"
+python3 test_file_similarity.py channel -t README.md --model ngram --prior-file simulation.py --coder rans --corruption-rate 0.5 --fec-nsym 8 --seed 42
