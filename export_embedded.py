@@ -16,6 +16,9 @@ from protocol import (
     RANS_TOTAL,
     quantize_cdf,
 )
+
+RANS_BYTE_MASK = 0xFF
+
 from simulation import NGramContextModel
 
 
