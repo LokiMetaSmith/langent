@@ -156,6 +156,25 @@ int main(void) {{
     }}
     size_t c_len = langent_rans_enc_finish(&enc);
     assert(c_len == py_wire_len);
+
+    if (c_len != py_wire_len) {
+        fprintf(stderr, "length mismatch: c_len=%zu py_wire_len=%zu\n", c_len, py_wire_len);
+    }
+    size_t min_len = c_len < py_wire_len ? c_len : py_wire_len;
+    for (size_t i = 0U; i < min_len; ++i) {
+        if (out_buf[i] != py_wire[i]) {
+            fprintf(
+                stderr,
+                "first diff at idx=%zu: c=0x%02x py=0x%02x (state=0x%08x)\n",
+                i,
+                (unsigned)out_buf[i],
+                (unsigned)py_wire[i],
+                (unsigned)enc.state
+            );
+            break;
+        }
+    }
+    
     assert(memcmp(out_buf, py_wire, py_wire_len) == 0);
 
     /* Decode back in C99 rANS and verify exact byte recovery */
