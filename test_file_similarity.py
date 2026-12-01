@@ -36,6 +36,10 @@ from llm_predictor import (
     LLMTokenPredictiveModel,
 )
 from protocol import (
+    CODER_ARITHMETIC,
+    CODER_RANS,
+    CODERS,
+    DEFAULT_MAX_PACKET_SIZE,
     AdaptiveByteModel,
     PredictiveModel,
     TokenPredictiveModel,
@@ -243,6 +247,19 @@ def run_benchmark(size: int = 1_000_000, pattern_len: int = 16) -> int:
     )
     return 0
 
+def _add_framing_args(parser: argparse.ArgumentParser) -> None:
+    """Attach MTU packet-size and compact LoRaWAN header flags to subcommands."""
+    parser.add_argument(
+        "--max-packet-size",
+        type=int,
+        default=DEFAULT_MAX_PACKET_SIZE,
+        help=f"Maximum wire packet size in bytes (e.g., 53 for LoRaWAN US915 DR1; default: {DEFAULT_MAX_PACKET_SIZE})",
+    )
+    parser.add_argument(
+        "--compact-lorawan",
+        action="store_true",
+        help="Use 2-byte compact LoRaWAN header ([flags, seq]) and compress before MTU fragmentation",
+    )
 
 def _create_model(
     model_name: str,
@@ -413,6 +430,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Hutter parameter footprint in bytes to charge the LLM strategy (default: 0 for pre-deployed endpoint)",
     )
     _add_llm_args(amortize_parser)
+    _add_framing_args(amortize_parser)
 
     # rabin subcommand
     rabin_parser = subparsers.add_parser(
@@ -634,6 +652,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum transition count to retain when pre-warming NGramContextModel (default: 1)",
     )
     _add_llm_args(channel_parser)
+    _add_framing_args(channel_parser)
 
     # cdc subcommand
     cdc_parser = subparsers.add_parser(
