@@ -947,20 +947,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             token_stream=use_tokens,
             llm_system_prompt=llm_system_prompt,
         )
-        res = simulate_packet_transfer(
+
+        metrics = simulate_packet_transfer(
             payload,
             drop_rate=args.drop_rate,
             corruption_rate=args.corruption_rate,
             max_packet_size=args.max_packet_size,
-            use_arithmetic_coding=not args.no_arithmetic,
+            use_arithmetic_coding=not args.raw,
             encoder_model=enc_model,
             decoder_model=dec_model,
             seed=args.seed,
             coder=args.coder,
-            reset_model_per_packet=(args.keyframe_interval == 0),
+            reset_model_per_packet=not args.sliding_window,
             keyframe_interval=args.keyframe_interval,
             fec_nsym=args.fec_nsym,
             is_token_stream=use_tokens,
+            compact_lorawan=args.compact_lorawan,
+            compress_before_fragment=args.compact_lorawan,
         )
         print("=== Lossy Wireless Channel Simulation Report ===")
         for k, v in res.items():
