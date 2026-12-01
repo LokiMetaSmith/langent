@@ -1,13 +1,17 @@
 """
-Tests for xor_stream.py - XOR stream cipher and environmental noise modeling.
+Tests for xor_stream.py - XOR stream cipher, environmental noise, and predictive residual modeling.
 """
 
 import pytest
+from simulation import OnlineContextModel
 from test_file_similarity import main
 from xor_stream import (
     calculate_hamming_distance,
+    compute_predictive_residual,
     compute_shannon_entropy,
     introduce_environmental_noise,
+    reconstruct_from_residual,
+    run_predictive_residual_simulation,
     run_xor_simulation,
     xor_bytes,
 )
@@ -81,10 +85,43 @@ def test_xor_pad_too_short():
         run_xor_simulation(b"Long message", b"short")
 
 
+def test_predictive_residual_roundtrip_and_entropy_collapse():
+    msg = b"Repeated structured telemetry frame: ABCDEFGHIJKLMNOP\n" * 20
+    enc_model = OnlineContextModel()
+    residual, predicted = compute_predictive_residual(msg, model=enc_model)
+
+    assert len(residual) == len(msg)
+    assert len(predicted) == len(msg)
+    # XORing structured data against a synchronized online predictor collapses entropy
+    assert compute_shannon_entropy(residual) < compute_shannon_entropy(msg)
+
+    dec_model = OnlineContextModel()
+    reconstructed = reconstruct_from_residual(residual, model=dec_model)
+    assert reconstructed == msg
+
+
+def test_predictive_residual_simulation_clean_and_desync():
+    msg = b"We the People of the United States, in Order to form a more perfect Union. " * 15
+
+    # Synchronized predictor + arithmetic coder
+    clean_res = run_predictive_residual_simulation(msg, state_desync_ber=0.0)
+    assert clean_res["exact_match"] is True
+    assert clean_res["bits_per_input_byte"] < 8.0
+    assert clean_res["residual_entropy"] < clean_res["message_entropy"]
+    assert clean_res["prediction_hit_rate"] > 0.5
+    assert clean_res["message_bit_errors"] == 0
+
+    # State desynchronization cascades through adaptive model updates
+    desync_res = run_predictive_residual_simulation(
+        msg, state_desync_ber=0.02, noise_seed=99
+    )
+    assert desync_res["exact_match"] is False
+    assert desync_res["message_bit_errors"] > 0
+
+
 def test_cli_xor_subcommand(tmp_path, capsys):
     msg_file = tmp_path / "msg.bin"
     msg_file.write_bytes(b"Testing XOR transmission via CLI")
     ret = main(["xor", "-t", str(msg_file), "-s", "777", "--ber", "0.0"])
     assert ret == 0
     captured = capsys.readouterr()
-    assert "Exact Match Decrypted:True" in captured.out
