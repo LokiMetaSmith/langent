@@ -11,12 +11,13 @@ Provides:
 - Framed binary packet protocol and lossy wireless channel simulation
 - Content-Defined Chunking (CDC) dictionary & shared context cache matching
 - Hutter total-cost amortization benchmarking
-- Network-port LLM predictive coding adapter
+- Network-port LLM predictive coding adapter (byte-level and subword BPE token streams)
 """
 
 import argparse
 import difflib
 import glob
+import inspect
 import os
 import sys
 import time
@@ -28,8 +29,18 @@ from cdc import (
     encode_cdc_packets,
     evaluate_chunk_overlap,
 )
-from llm_predictor import DEFAULT_LLM_HOST, DEFAULT_LLM_PORT, LLMPredictiveModel
-from protocol import AdaptiveByteModel, PredictiveModel, simulate_packet_transfer
+from llm_predictor import (
+    DEFAULT_LLM_HOST,
+    DEFAULT_LLM_PORT,
+    LLMPredictiveModel,
+    LLMTokenPredictiveModel,
+)
+from protocol import (
+    AdaptiveByteModel,
+    PredictiveModel,
+    TokenPredictiveModel,
+    simulate_packet_transfer,
+)
 from simulation import (
     EntropyStream,
     NGramContextModel,
@@ -235,14 +246,17 @@ def run_benchmark(size: int = 1_000_000, pattern_len: int = 16) -> int:
 def _create_model(
     model_name: str,
     prior_bytes: bytes = b"",
+    min_count: int = 1,
     llm_host: str = DEFAULT_LLM_HOST,
     llm_port: int = DEFAULT_LLM_PORT,
     llm_model: str = "local-model",
     llm_endpoint: str = "/v1/completions",
-) -> PredictiveModel:
+    token_stream: bool = False,
+) -> Union[PredictiveModel, TokenPredictiveModel]:
     """Instantiate a deterministic predictive model (local n-gram/Markov or network LLM port)."""
     if model_name == "llm":
-        return LLMPredictiveModel(
+        cls = LLMTokenPredictiveModel if token_stream else LLMPredictiveModel
+        return cls(
             host=llm_host,
             port=llm_port,
             model_name=llm_model,
@@ -257,11 +271,11 @@ def _create_model(
             else OnlineContextModel()
         )
     if model_name == "ngram":
-        return (
-            NGramContextModel.from_corpus(prior_bytes)
-            if prior_bytes
-            else NGramContextModel()
-        )
+        if not prior_bytes:
+            return NGramContextModel()
+        if "min_count" in inspect.signature(NGramContextModel.from_corpus).parameters:
+            return NGramContextModel.from_corpus(prior_bytes, min_count=min_count)
+        return NGramContextModel.from_corpus(prior_bytes)
     raise ValueError(f"Unknown predictive model: {model_name}")
 
 
@@ -288,6 +302,11 @@ def _add_llm_args(parser: argparse.ArgumentParser) -> None:
         choices=["/v1/completions", "/completion"],
         default="/v1/completions",
         help="LLM server endpoint path (default: /v1/completions)",
+    )
+    parser.add_argument(
+        "--token-stream",
+        action="store_true",
+        help="Use subword BPE token-level coding (FLAG_TOKEN_STREAM) instead of byte-by-byte coding",
     )
 
 
@@ -346,6 +365,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["arithmetic", "rans"],
         default="rans",
         help="Entropy coder backend: 'arithmetic' or 'rans' (default: rans)",
+    )
+    amortize_parser.add_argument(
+        "--min-count",
+        type=int,
+        default=1,
+        help="Minimum transition count to retain when pre-warming NGramContextModel (default: 1)",
     )
 
     # rabin subcommand
@@ -419,6 +444,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--prior-file",
         default=None,
         help="Optional shared reference corpus to pre-warm the model's base prior (zero wire overhead)",
+    )
+    predict_parser.add_argument(
+        "--min-count",
+        type=int,
+        default=1,
+        help="Minimum transition count to retain when pre-warming NGramContextModel (default: 1)",
     )
     predict_parser.add_argument(
         "--cache-file",
@@ -548,6 +579,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional shared reference corpus to pre-warm the model's base prior",
     )
+    channel_parser.add_argument(
+        "--min-count",
+        type=int,
+        default=1,
+        help="Minimum transition count to retain when pre-warming NGramContextModel (default: 1)",
+    )
     _add_llm_args(channel_parser)
 
     # cdc subcommand
@@ -618,11 +655,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 prior_bytes = pf.read()
 
         messages = [msg] * max(1, args.repeats)
-        report = benchmark_hutter_amortization(
-            messages,
-            prior_corpus=prior_bytes or None,
-            coder=args.coder,
-        )
+        amort_kwargs = {
+            "prior_corpus": prior_bytes or None,
+            "coder": args.coder,
+        }
+        if "min_count" in inspect.signature(benchmark_hutter_amortization).parameters:
+            amort_kwargs["min_count"] = args.min_count
+
+        report = benchmark_hutter_amortization(messages, **amort_kwargs)  # type: ignore[arg-type]
         print("=== Hutter Total-Cost Amortization Report ===")
         print(
             f"Messages: {report['message_count']} | "
@@ -690,21 +730,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             with open(args.prior_file, "rb") as pf:
                 prior_bytes = pf.read()
 
+        use_tokens = args.token_stream and args.model == "llm"
         enc_model = _create_model(
             args.model,
             prior_bytes,
+            min_count=args.min_count,
             llm_host=args.llm_host,
             llm_port=args.llm_port,
             llm_model=args.llm_model,
             llm_endpoint=args.llm_endpoint,
+            token_stream=use_tokens,
         )
         dec_model = _create_model(
             args.model,
             prior_bytes,
+            min_count=args.min_count,
             llm_host=args.llm_host,
             llm_port=args.llm_port,
             llm_model=args.llm_model,
             llm_endpoint=args.llm_endpoint,
+            token_stream=use_tokens,
         )
         cache = None
         if args.cache_file:
@@ -715,8 +760,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         metrics = run_predictive_simulation(
             payload,
             use_cdc=not args.no_cdc,
-            encoder_model=enc_model,
-            decoder_model=dec_model,
+            encoder_model=enc_model,  # type: ignore[arg-type]
+            decoder_model=dec_model,  # type: ignore[arg-type]
             context_cache=cache,
             drop_rate=args.drop_rate,
             corruption_rate=args.corruption_rate,
@@ -782,21 +827,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             with open(args.prior_file, "rb") as pf:
                 prior_bytes = pf.read()
 
+        use_tokens = args.token_stream and args.model == "llm"
         enc_model = _create_model(
             args.model,
             prior_bytes,
+            min_count=args.min_count,
             llm_host=args.llm_host,
             llm_port=args.llm_port,
             llm_model=args.llm_model,
             llm_endpoint=args.llm_endpoint,
+            token_stream=use_tokens,
         )
         dec_model = _create_model(
             args.model,
             prior_bytes,
+            min_count=args.min_count,
             llm_host=args.llm_host,
             llm_port=args.llm_port,
             llm_model=args.llm_model,
             llm_endpoint=args.llm_endpoint,
+            token_stream=use_tokens,
         )
         res = simulate_packet_transfer(
             payload,
@@ -811,6 +861,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             reset_model_per_packet=(args.keyframe_interval == 0),
             keyframe_interval=args.keyframe_interval,
             fec_nsym=args.fec_nsym,
+            is_token_stream=use_tokens,
         )
         print("=== Lossy Wireless Channel Simulation Report ===")
         for k, v in res.items():
