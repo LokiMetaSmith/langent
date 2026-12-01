@@ -212,3 +212,122 @@ def test_cli_channel_with_llm_port(tmp_path, capsys):
     finally:
         server.shutdown()
         server.server_close()
+
+def test_cli_compact_lorawan_and_system_prompt_flags(tmp_path):
+    import json
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received_prompts = []
+
+    class _MockLLMHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_prompts.append(body.get("prompt", ""))
+            # Return deterministic top-K completion_probabilities for /completion
+            resp = {
+                "completion_probabilities": [
+                    {
+                        "content": "",
+                        "probs": [
+                            {"tok_str": '{"node":', "prob": 0.65},
+                            {"tok_str": "strat-", "prob": 0.20},
+                            {"tok_str": "NOMINAL", "prob": 0.10},
+                        ],
+                    }
+                ]
+            }
+            encoded = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _MockLLMHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        schema_prefix = '{"node":"strat-00","status":"NOMINAL"}\n'
+        schema_file = tmp_path / "schema.json"
+        schema_file.write_text(schema_prefix, encoding="utf-8")
+
+        target_file = tmp_path / "telemetry.json"
+        target_file.write_bytes(b'{"node":"strat-00","status":"NOMINAL"}\n' * 2)
+
+        # 1. Verify channel subcommand with --compact-lorawan, --max-packet-size 53, and --llm-system-prompt
+        res_channel = subprocess.run(
+            [
+                sys.executable,
+                "test_file_similarity.py",
+                "channel",
+                "-t",
+                str(target_file),
+                "--model",
+                "llm",
+                "--token-stream",
+                "--llm-host",
+                "127.0.0.1",
+                "--llm-port",
+                str(port),
+                "--llm-endpoint",
+                "/completion",
+                "--coder",
+                "rans",
+                "--max-packet-size",
+                "53",
+                "--compact-lorawan",
+                "--llm-system-prompt",
+                schema_prefix,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "reconstructed_successfully: True" in res_channel.stdout
+        assert any(p.startswith(schema_prefix) for p in received_prompts)
+
+        # 2. Verify amortize subcommand with --compact-lorawan, --max-packet-size 53, and --llm-system-prompt-file
+        received_prompts.clear()
+        res_amort = subprocess.run(
+            [
+                sys.executable,
+                "test_file_similarity.py",
+                "amortize",
+                "-t",
+                str(target_file),
+                "--repeats",
+                "2",
+                "--max-packet-size",
+                "53",
+                "--compact-lorawan",
+                "--include-llm",
+                "--llm-host",
+                "127.0.0.1",
+                "--llm-port",
+                str(port),
+                "--llm-endpoint",
+                "/completion",
+                "--coder",
+                "rans",
+                "--llm-system-prompt-file",
+                str(schema_file),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert "Hutter Total-Cost Amortization Report" in res_amort.stdout
+        assert "llm_subword" in res_amort.stdout
+        assert any(p.startswith(schema_prefix) for p in received_prompts)
+    finally:
+        server.shutdown()
+        server.server_close()
