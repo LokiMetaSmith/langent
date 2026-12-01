@@ -823,7 +823,7 @@ def benchmark_hutter_amortization(
                     use_arithmetic_coding=False,
                     start_seq=idx * 1024,
                     compact_lorawan=compact_lorawan,
-                    compress_before_fragment=compress_before_fragment,
+                    compress_before_fragment=use_stream_frag,
                 )
             elif name == "zlib_per_message":
                 compressed_msg = zlib.compress(msg, level=6)
@@ -833,7 +833,7 @@ def benchmark_hutter_amortization(
                     use_arithmetic_coding=False,
                     start_seq=idx * 1024,
                     compact_lorawan=compact_lorawan,
-                    compress_before_fragment=compress_before_fragment,
+                    compress_before_fragment=use_stream_frag,
                 )
             else:
                 assert model is not None
@@ -858,9 +858,9 @@ def benchmark_hutter_amortization(
                         keyframe_interval=keyframe_interval,
                         start_seq=idx * 1024,
                         compact_lorawan=compact_lorawan,
-                        compress_before_fragment=compress_before_fragment,
+                        compress_before_fragment=use_stream_frag,
                     )
-
+                   
             msg_wire = sum(len(p.serialize(compact=compact_lorawan)) for p in pkts)
             running_wire += msg_wire
             cum_wire.append(running_wire)
