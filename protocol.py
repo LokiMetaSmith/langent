@@ -1246,13 +1246,15 @@ def simulate_packet_transfer(
     reset_model_per_packet: bool = True,
     keyframe_interval: int = 0,
     fec_nsym: int = 0,
+    erasure_parity: int = 0,
     is_token_stream: bool = False,
     compact_lorawan: bool = False,
     compress_before_fragment: bool = False,
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Simulates encoding, framing, optional Reed-Solomon FEC parity protection,
-    and transmission over a lossy wireless channel.
+    optional cross-packet K-of-(K+M) erasure coding across stream fragments, and
+    transmission over a lossy wireless channel.
     """
     packets = fragment_payload(
         payload,
@@ -1267,7 +1269,41 @@ def simulate_packet_transfer(
         compress_before_fragment=compress_before_fragment,
         fec_nsym=fec_nsym,
     )
-    raw_frames = [pkt.serialize(compact=compact_lorawan) for pkt in packets]
+
+    k_data = len(packets)
+    use_erasure = (
+        erasure_parity > 0
+        and compress_before_fragment
+        and k_data > 1
+        and all(p.is_stream_fragment for p in packets)
+    )
+
+    parity_meta: List[Tuple[int, bytes, Packet]] = []
+    if use_erasure:
+        raw_frags = [p.payload for p in packets]
+        _, parity_entries, _ = encode_erasure_burst(
+            raw_frags,
+            parity_count=erasure_parity,
+            start_seq=packets[0].seq_num,
+        )
+        first_pkt = packets[0]
+        for p_seq, p_wire in parity_entries:
+            p_pkt = Packet(
+                seq_num=p_seq,
+                payload=p_wire,
+                decoded_length=0,
+                is_last=False,
+                is_token_stream=first_pkt.is_token_stream,
+                is_arithmetic_coded=first_pkt.is_arithmetic_coded,
+                state_reset=False,
+                is_rans=first_pkt.is_rans,
+                compact_header=compact_lorawan,
+                is_stream_fragment=False,
+            )
+            parity_meta.append((p_seq, p_wire, p_pkt))
+
+    all_tx_packets = packets + [entry[2] for entry in parity_meta]
+    raw_frames = [pkt.serialize(compact=compact_lorawan) for pkt in all_tx_packets]
     wire_frames = (
         [fec_encode_frame(frame, fec_nsym) for frame in raw_frames]
         if fec_nsym > 0
@@ -1275,6 +1311,7 @@ def simulate_packet_transfer(
     )
 
     compressed_payload_bytes = sum(len(pkt.payload) for pkt in packets)
+    erasure_parity_bytes = sum(len(entry[1]) for entry in parity_meta)
     total_wire_bytes = sum(len(frame) for frame in wire_frames)
     fec_parity_bytes = total_wire_bytes - sum(len(f) for f in raw_frames)
 
@@ -1283,7 +1320,8 @@ def simulate_packet_transfer(
     )
     delivered_frames, channel_stats = channel.transmit(wire_frames)
 
-    valid_packets: List[Packet] = []
+    valid_data_packets: List[Packet] = []
+    received_parity_frames: List[Tuple[int, bytes]] = []
     crc_errors = 0
     fec_unrecoverable = 0
     fec_corrected_bytes = 0
@@ -1300,29 +1338,29 @@ def simulate_packet_transfer(
                 compact=compact_lorawan,
                 decoded_length=(len(payload) if (compact_lorawan and idx == 0) else None),
             )
-            valid_packets.append(pkt)
+            if use_erasure and pkt.seq_num >= k_data:
+                received_parity_frames.append((pkt.seq_num, pkt.payload))
+            else:
+                valid_data_packets.append(pkt)
         except ReedSolomonError:
             fec_unrecoverable += 1
         except ValueError:
             crc_errors += 1
 
-    # Single synchronized pass tracking keyframe boundaries and sequence continuity
     dec_model: Union[PredictiveModel, TokenPredictiveModel] = (
         decoder_model if decoder_model is not None else AdaptiveByteModel()
     )
-    sorted_valid = sorted(valid_packets, key=lambda p: p.seq_num)
+    sorted_valid = sorted(valid_data_packets, key=lambda p: p.seq_num)
 
     recovered_chunks: List[bytes] = []
     recovered_bytes = 0
 
     if any(p.is_stream_fragment for p in sorted_valid):
-        if (
-            len(sorted_valid) == len(packets)
-            and [p.seq_num for p in sorted_valid] == list(range(len(packets)))
-            and sorted_valid[-1].is_last
-        ):
-            first = sorted_valid[0]
-            target_len = len(payload) if compact_lorawan else first.decoded_length
+        first = sorted_valid[0]
+        target_len = len(payload) if compact_lorawan else first.decoded_length
+        original_stream_len = sum(len(p.payload) for p in packets)
+
+        if len(sorted_valid) == k_data and [p.seq_num for p in sorted_valid] == list(range(k_data)):
             combined_wire = b"".join(p.payload for p in sorted_valid)
             decoded_all = _decode_stream_bytes(
                 combined_wire,
@@ -1335,7 +1373,29 @@ def simulate_packet_transfer(
             )
             recovered_chunks.append(decoded_all)
             recovered_bytes = len(decoded_all)
-    else:
+        elif use_erasure and (len(sorted_valid) + len(received_parity_frames)) >= k_data:
+            try:
+                data_map = {p.seq_num: p.payload for p in sorted_valid}
+                reconstructed_wire = decode_erasure_burst(
+                    data_map,
+                    parity_frames=received_parity_frames,
+                    k=k_data,
+                    original_stream_len=original_stream_len,
+                )
+                decoded_all = _decode_stream_bytes(
+                    reconstructed_wire,
+                    decoded_length=target_len,
+                    is_arithmetic_coded=first.is_arithmetic_coded,
+                    is_token_stream=first.is_token_stream,
+                    is_rans=first.is_rans,
+                    state_reset=first.state_reset,
+                    model=dec_model,
+                )
+                recovered_chunks.append(decoded_all)
+                recovered_bytes = len(decoded_all)
+            except (ValueError, ZeroDivisionError):
+                pass
+    elif not use_erasure:
         in_sync = False
         expected_seq = 0
 
@@ -1355,8 +1415,7 @@ def simulate_packet_transfer(
                 expected_seq = pkt.seq_num + 1
 
     can_reconstruct = (
-        len(sorted_valid) == len(packets)
-        and recovered_bytes == len(payload)
+        recovered_bytes == len(payload)
         and b"".join(recovered_chunks) == payload
     )
 
@@ -1368,16 +1427,17 @@ def simulate_packet_transfer(
         "raw_payload_bytes": len(payload),
         "compressed_payload_bytes": compressed_payload_bytes,
         "fec_parity_bytes": fec_parity_bytes,
+        "erasure_parity_bytes": erasure_parity_bytes,
         "total_wire_bytes": total_wire_bytes,
         "bits_per_input_byte": round(bits_per_input_byte, 4),
-        "total_packets": len(packets),
+        "total_packets": len(all_tx_packets),
         "packets_sent": channel_stats["total_sent"],
         "packets_dropped": channel_stats["dropped"],
         "packets_corrupted": channel_stats["corrupted"],
         "fec_corrected_bytes": fec_corrected_bytes,
         "fec_unrecoverable": fec_unrecoverable,
         "crc_errors_detected": crc_errors,
-        "valid_packets_received": len(valid_packets),
+        "valid_packets_received": len(valid_data_packets) + len(received_parity_frames),
         "recovered_payload_bytes": recovered_bytes,
         "reconstructed_successfully": can_reconstruct,
     }
