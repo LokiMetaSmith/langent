@@ -1,16 +1,21 @@
 """
-Unit and integration tests for simulation.py and new streaming/benchmark capabilities.
+Unit and integration tests for simulation.py and streaming/benchmark capabilities.
 """
 
 import io
+import os
 import pytest
+from cdc import SharedContextCache
 from simulation import (
     EntropyStream,
+    OnlineContextModel,
     Token,
     build_entropy_index,
+    compare_transmission_strategies,
     decode_transmission,
     encode_transmission,
     generate_prng_entropy,
+    run_predictive_simulation,
     run_simulation,
 )
 from test_file_similarity import main, stream_rabin_karp_matcher
@@ -79,6 +84,70 @@ class TestSimulation:
         assert metrics["literal_tokens_count"] == 1
 
 
+class TestPredictiveSimulation:
+    def test_online_context_model_determinism_and_reset(self):
+        m1 = OnlineContextModel(vocab_size=256, step_weight=16, max_row_total=512)
+        m2 = OnlineContextModel(vocab_size=256, step_weight=16, max_row_total=512)
+
+        sample = b"deterministic_online_adaptation_sequence_" * 30
+        for b in sample:
+            assert m1.get_cdf() == m2.get_cdf()
+            m1.observe(b)
+            m2.observe(b)
+
+        assert m1.model_footprint_bytes() == 256 * 256 * 2
+
+        m1.reset()
+        fresh = OnlineContextModel(vocab_size=256, step_weight=16, max_row_total=512)
+        assert m1.get_cdf() == fresh.get_cdf()
+
+    def test_predictive_simulation_structured_vs_random(self):
+        structured = (
+            b"We the People of the United States, in Order to form a more perfect Union, "
+            b"establish Justice, insure domestic Tranquility, provide for the common defence. "
+            * 15
+        )
+        res_struct = run_predictive_simulation(structured, use_cdc=True)
+        assert res_struct["verified"] is True
+        assert res_struct["compression_ratio"] < 0.6
+        assert res_struct["bits_per_input_byte"] < 4.8
+
+        # Uniform random noise cannot be compressed below Shannon's 8 bits/byte limit
+        random_bytes = os.urandom(2048)
+        res_rand = run_predictive_simulation(random_bytes, use_cdc=False)
+        assert res_rand["verified"] is True
+        assert res_rand["bits_per_input_byte"] >= 7.9
+
+    def test_predictive_simulation_with_shared_cache_and_loss(self):
+        base = b"Telemetry Packet Frame: Node=0x4A Status=NOMINAL\n" * 40
+        cache = SharedContextCache()
+        cache.add_data(base)
+
+        clean_res = run_predictive_simulation(
+            base, use_cdc=True, context_cache=cache, drop_rate=0.0
+        )
+        assert clean_res["verified"] is True
+        assert clean_res["cache_hits"] > 0
+
+        lossy_res = run_predictive_simulation(
+            base, use_cdc=True, context_cache=cache, drop_rate=0.5, seed=42
+        )
+        assert lossy_res["verified"] is False
+        assert lossy_res["packets_dropped"] > 0
+
+    def test_compare_transmission_strategies(self):
+        payload = b"Repeated structured protocol message.\n" * 40
+        comp = compare_transmission_strategies(payload, entropy_seed=7, entropy_pool_size=8192)
+        legacy = comp["legacy_entropy_pointers"]
+        predictive = comp["predictive_arithmetic_cdc"]
+
+        assert legacy["verified"] is True
+        assert predictive["verified"] is True
+        # Legacy pointer search exhibits negative compression (> 1.0), whereas predictive compresses (< 1.0)
+        assert legacy["compression_ratio"] >= 1.0
+        assert predictive["compression_ratio"] < legacy["compression_ratio"]
+
+
 class TestStreamingRabinKarp:
     def test_streaming_matches_in_memory(self):
         data = b"0123456789" * 50 + b"MATCH_HERE" + b"0123456789" * 20 + b"MATCH_HERE"
@@ -109,11 +178,8 @@ class TestExtendedCLI:
         ret = main(["simulate", "-t", str(target), "-s", "42", "--entropy-size", "10000"])
         assert ret == 0
         captured = capsys.readouterr()
-        assert "=== Transmission Simulation Report ===" in captured.out
+        assert "=== Legacy Entropy-Pointer Simulation Report ===" in captured.out
         assert "Round-trip Verified:   True" in captured.out
 
     def test_cli_benchmark_subcommand(self, capsys):
-        ret = main(["benchmark", "--size", "10000", "--pattern-len", "8"])
-        assert ret == 0
-        captured = capsys.readouterr()
-        assert "Benchmarking Rabin-Karp pattern search" in captured.out
+        ret = main(["benchmark", "--size", "10000", "--pattern
