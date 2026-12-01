@@ -41,6 +41,12 @@ HALF = 2 * FIRST_QTR
 THIRD_QTR = 3 * FIRST_QTR
 MAX_FREQ = 1 << 16  # 16-bit quantized probability precision
 
+# Shared predictor & framing defaults
+DEFAULT_VOCAB_SIZE = 256
+DEFAULT_STEP_WEIGHT = 16
+DEFAULT_MAX_TOTAL = 1 << 14
+DEFAULT_MAX_PACKET_SIZE = 1400
+
 
 class PredictiveModel(Protocol):
     """
@@ -72,34 +78,71 @@ class PredictiveModel(Protocol):
         ...
 
 
-class AdaptiveByteModel:
+class BasePredictiveModel:
+    """
+    Shared base class for deterministic integer-CDF predictors.
+    Provides common vocabulary storage, CDF accumulation, and default hooks.
+    """
+
+    def __init__(
+        self,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        step_weight: int = DEFAULT_STEP_WEIGHT,
+        max_total: int = DEFAULT_MAX_TOTAL,
+    ):
+        self._vocab_size = vocab_size
+        self._step_weight = step_weight
+        self._max_total = min(max_total, MAX_FREQ - vocab_size)
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
+
+    def _freqs_to_cdf(self, freqs: Sequence[int]) -> List[int]:
+        """Convert a per-symbol frequency table into a cumulative distribution [0..total]."""
+        cdf = [0] * (self._vocab_size + 1)
+        running = 0
+        for i, f in enumerate(freqs):
+            running += f
+            cdf[i + 1] = running
+        return cdf
+
+    def get_cdf(self) -> Sequence[int]:
+        raise NotImplementedError
+
+    def observe(self, symbol: int) -> None:
+        raise NotImplementedError
+
+    def reset(self) -> None:
+        pass
+
+    def model_footprint_bytes(self) -> int:
+        return 0
+
+
+class AdaptiveByteModel(BasePredictiveModel):
     """
     Zero-dependency deterministic byte-level predictor (vocab=256) with online
     Laplace-smoothed frequency adaptation. Serves as a baseline predictor and
     demonstrates deterministic on-the-fly synchronization without weight transmission.
     """
 
-    def __init__(self, vocab_size: int = 256, max_total: int = 1 << 14):
-        self._vocab_size = vocab_size
-        self._max_total = max_total
-        self.freqs: List[int] = [1] * vocab_size
-        self.total: int = vocab_size
-
-    @property
-    def vocab_size(self) -> int:
-        return self._vocab_size
+    def __init__(
+        self,
+        vocab_size: int = DEFAULT_VOCAB_SIZE,
+        step_weight: int = 1,
+        max_total: int = DEFAULT_MAX_TOTAL,
+    ):
+        super().__init__(vocab_size=vocab_size, step_weight=step_weight, max_total=max_total)
+        self.freqs: List[int] = [1] * self._vocab_size
+        self.total: int = self._vocab_size
 
     def get_cdf(self) -> List[int]:
-        cdf = [0] * (self._vocab_size + 1)
-        running = 0
-        for i, f in enumerate(self.freqs):
-            running += f
-            cdf[i + 1] = running
-        return cdf
+        return self._freqs_to_cdf(self.freqs)
 
     def observe(self, symbol: int) -> None:
-        self.freqs[symbol] += 1
-        self.total += 1
+        self.freqs[symbol] += self._step_weight
+        self.total += self._step_weight
         if self.total >= self._max_total:
             # Periodic integer halving preserves recency bias and prevents overflow
             new_total = 0
@@ -385,7 +428,7 @@ class Packet:
 
 def fragment_payload(
     payload: bytes,
-    max_payload_per_packet: int = 1400,
+    max_payload_per_packet: int = DEFAULT_MAX_PACKET_SIZE,
     is_token_stream: bool = False,
     use_arithmetic_coding: bool = True,
     model: Optional[PredictiveModel] = None,
@@ -532,7 +575,7 @@ def simulate_packet_transfer(
     payload: bytes,
     drop_rate: float = 0.0,
     corruption_rate: float = 0.0,
-    max_packet_size: int = 1400,
+    max_packet_size: int = DEFAULT_MAX_PACKET_SIZE,
     use_arithmetic_coding: bool = True,
     encoder_model: Optional[PredictiveModel] = None,
     decoder_model: Optional[PredictiveModel] = None,
