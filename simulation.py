@@ -17,6 +17,8 @@ import random
 import struct
 import time
 import zlib
+import math
+from dataclasses import dataclass
 from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 from cdc import SharedContextCache, encode_cdc_packets
@@ -956,6 +958,180 @@ def benchmark_short_telemetry_frames(
     )
 
 
+#Regional Presets, SX1262 ToA & Energy Profiling        
+@dataclass(frozen=True)
+class LoRaWANDataRateProfile:
+    """Regional LoRaWAN data-rate configuration and radio parameters."""
+
+    region: str
+    dr: int
+    sf: int
+    bw_hz: int
+    cr_denom: int  # e.g. 5 for 4/5
+    max_frm_payload: int
+    dwell_limit_ms: Optional[float] = None
+    duty_cycle: Optional[float] = None
+
+
+LORAWAN_REGIONS: Dict[str, Dict[int, LoRaWANDataRateProfile]] = {
+    "US915": {
+        0: LoRaWANDataRateProfile("US915", 0, 10, 125_000, 5, 11, dwell_limit_ms=400.0),
+        1: LoRaWANDataRateProfile("US915", 1, 9, 125_000, 5, 53, dwell_limit_ms=400.0),
+        2: LoRaWANDataRateProfile("US915", 2, 8, 125_000, 5, 125, dwell_limit_ms=400.0),
+        3: LoRaWANDataRateProfile("US915", 3, 7, 125_000, 5, 242, dwell_limit_ms=400.0),
+        4: LoRaWANDataRateProfile("US915", 4, 8, 500_000, 5, 242, dwell_limit_ms=400.0),
+    },
+    "EU868": {
+        0: LoRaWANDataRateProfile("EU868", 0, 12, 125_000, 5, 51, duty_cycle=0.01),
+        1: LoRaWANDataRateProfile("EU868", 1, 11, 125_000, 5, 51, duty_cycle=0.01),
+        2: LoRaWANDataRateProfile("EU868", 2, 10, 125_000, 5, 51, duty_cycle=0.01),
+        3: LoRaWANDataRateProfile("EU868", 3, 9, 125_000, 5, 115, duty_cycle=0.01),
+        4: LoRaWANDataRateProfile("EU868", 4, 8, 125_000, 5, 242, duty_cycle=0.01),
+        5: LoRaWANDataRateProfile("EU868", 5, 7, 125_000, 5, 242, duty_cycle=0.01),
+    },
+}
+
+
+def get_lorawan_profile(region: str, dr: int) -> LoRaWANDataRateProfile:
+    """Look up a validated LoRaWAN regional data-rate profile."""
+    reg_key = region.strip().upper()
+    if reg_key not in LORAWAN_REGIONS:
+        raise ValueError(f"Unsupported LoRaWAN region '{region}'; expected one of {sorted(LORAWAN_REGIONS)}")
+    dr_map = LORAWAN_REGIONS[reg_key]
+    if dr not in dr_map:
+        raise ValueError(f"Unsupported DR{dr} for region {reg_key}; valid DRs: {sorted(dr_map)}")
+    return dr_map[dr]
+
+
+def sx1262_tx_current_ma(tx_power_dbm: float) -> float:
+    """
+    Estimate SX1262 transmit current (mA) at 3.3 V supply from datasheet
+    reference operating points (~90 mA at +14 dBm, ~118 mA at +22 dBm).
+    """
+    if tx_power_dbm <= 14.0:
+        # Smooth sub-14 dBm scaling down from 90 mA at +14 dBm
+        return max(24.0, 90.0 - (14.0 - tx_power_dbm) * 4.5)
+    if tx_power_dbm >= 22.0:
+        return 118.0  #
+    frac = (tx_power_dbm - 14.0) / (22.0 - 14.0)
+    return 90.0 + frac * (118.0 - 90.0)  #
+
+
+def compute_lora_time_on_air_ms(
+    payload_bytes: int,
+    sf: int,
+    bw_hz: int = 125_000,
+    cr_denom: int = 5,
+    preamble_symbols: int = 8,
+    explicit_header: bool = True,
+    crc_enabled: bool = True,
+) -> float:
+    """
+    Compute LoRa packet Time-on-Air (in milliseconds) per Semtech AN1200.13
+    with Low Data Rate Optimization (LDRO) enabled automatically when symbol
+    duration exceeds 16 ms.
+    """
+    if payload_bytes < 0:
+        raise ValueError("payload_bytes must be >= 0")
+    if not (5 <= sf <= 12):
+        raise ValueError(f"sf must be in 5..12, got {sf}")
+    if bw_hz <= 0:
+        raise ValueError(f"bw_hz must be > 0, got {bw_hz}")
+    if cr_denom not in (5, 6, 7, 8):
+        raise ValueError(f"cr_denom must be in 5..8, got {cr_denom}")
+
+    t_sym_ms = ((1 << sf) / float(bw_hz)) * 1000.0
+    ldro = 1 if t_sym_ms > 16.0 else 0
+    ih = 0 if explicit_header else 1
+    crc = 1 if crc_enabled else 0
+    cr_index = cr_denom - 4  # 1..4 for 4/5..4/8
+
+    numerator = (
+        8 * payload_bytes
+        - 4 * sf
+        + 28
+        + 16 * crc
+        - 20 * ih
+    )
+    denom = 4 * (sf - 2 * ldro)
+    coded_blocks = max(0, math.ceil(numerator / denom))
+    n_payload = 8 + coded_blocks * (cr_index + 4)
+    n_total = preamble_symbols + 4.25 + n_payload
+    return round(n_total * t_sym_ms, 3)
+
+
+def profile_lorawan_transmission(
+    packet_sizes_bytes: List[int],
+    region: str = "US915",
+    dr: int = 1,
+    tx_power_dbm: float = 20.0,
+    supply_voltage_v: float = 3.3,
+    lorawan_mac_overhead_bytes: int = 13,
+) -> Dict[str, object]:
+    """
+    Profile one or more uplink frames against a LoRaWAN regional ADR preset
+    and SX1262 transmit power budget.
+    """
+    profile = get_lorawan_profile(region, dr)
+    i_tx_ma = sx1262_tx_current_ma(tx_power_dbm)
+    power_mw = i_tx_ma * supply_voltage_v
+
+    per_packet: List[Dict[str, object]] = []
+    total_toa_ms = 0.0
+    total_energy_mj = 0.0
+    any_mtu_exceeded = False
+    any_dwell_violation = False
+
+    for idx, frm_len in enumerate(packet_sizes_bytes):
+        mtu_ok = frm_len <= profile.max_frm_payload
+        if not mtu_ok:
+            any_mtu_exceeded = True
+        phy_payload_len = frm_len + lorawan_mac_overhead_bytes
+        toa_ms = compute_lora_time_on_air_ms(
+            payload_bytes=phy_payload_len,
+            sf=profile.sf,
+            bw_hz=profile.bw_hz,
+            cr_denom=profile.cr_denom,
+        )
+        dwell_ok = (
+            True if profile.dwell_limit_ms is None else (toa_ms <= profile.dwell_limit_ms)
+        )
+        if not dwell_ok:
+            any_dwell_violation = True
+        energy_mj = round(power_mw * (toa_ms / 1000.0), 4)
+        total_toa_ms += toa_ms
+        total_energy_mj += energy_mj
+        per_packet.append(
+            {
+                "index": idx,
+                "frm_payload_bytes": frm_len,
+                "phy_payload_bytes": phy_payload_len,
+                "within_mtu": mtu_ok,
+                "time_on_air_ms": toa_ms,
+                "within_dwell_limit": dwell_ok,
+                "energy_mj": energy_mj,
+            }
+        )
+
+    return {
+        "region": profile.region,
+        "dr": profile.dr,
+        "sf": profile.sf,
+        "bw_hz": profile.bw_hz,
+        "max_frm_payload": profile.max_frm_payload,
+        "dwell_limit_ms": profile.dwell_limit_ms,
+        "tx_power_dbm": tx_power_dbm,
+        "tx_current_ma": round(i_tx_ma, 2),
+        "packet_count": len(packet_sizes_bytes),
+        "total_time_on_air_ms": round(total_toa_ms, 3),
+        "total_energy_mj": round(total_energy_mj, 4),
+        "any_mtu_exceeded": any_mtu_exceeded,
+        "any_dwell_violation": any_dwell_violation,
+        "packets": per_packet,
+    }
+
+
+                
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
     structured_sample = (
@@ -974,3 +1150,4 @@ if __name__ == "__main__":
     print("\n=== 2. Uniform Random Noise Payload (Shannon Limit Test) ===")
     for name, res in compare_transmission_strategies(random_sample).items():
         print(f"  {name}: {res}")
+
