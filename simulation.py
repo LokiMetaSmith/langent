@@ -15,7 +15,7 @@ import random
 import struct
 import time
 import zlib
-from typing import BinaryIO, Dict, List, Optional, Tuple, Union
+from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple, Union
 
 from cdc import SharedContextCache, encode_cdc_packets
 from protocol import (
