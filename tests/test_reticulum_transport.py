@@ -128,14 +128,23 @@ def test_proof_synchronized_link_carryover_and_failure_reset():
     msg2 = b'{"seq":2,"alt_m":24015.0,"temp_c":-54.1,"status":"NOMINAL"}\n' * 2
     msg3 = b'{"seq":3,"alt_m":24030.0,"temp_c":-54.2,"status":"NOMINAL"}\n' * 2
 
+    def _make_pkt(target_link: _FakeLink, raw_frame: bytes, expected_len: int):
+        return type(
+            "P",
+            (),
+            {
+                "send": staticmethod(
+                    lambda tl=target_link, rf=raw_frame, el=expected_len: tl.deliver(rf, el)
+                )
+            },
+        )()
+
     # Packet 0: always a keyframe (state_reset=True); receipt succeeds -> enables carryover for pkt 1
     pkt0, _ = ch.send_over_link(
         link,
         msg1,
         is_last=False,
-        packet_factory=lambda l, raw: type(
-            "P", (), {"send": lambda self=l, d=raw: self.deliver(d, len(msg1))}
-        )(),
+        packet_factory=lambda l, raw: _make_pkt(l, raw, len(msg1)),
     )
     assert pkt0.state_reset is True
 
@@ -144,9 +153,7 @@ def test_proof_synchronized_link_carryover_and_failure_reset():
         link,
         msg2,
         is_last=False,
-        packet_factory=lambda l, raw: type(
-            "P", (), {"send": lambda self=l, d=raw: self.deliver(d, len(msg2))}
-        )(),
+        packet_factory=lambda l, raw: _make_pkt(l, raw, len(msg2)),
     )
     assert pkt1.state_reset is False
 
@@ -156,9 +163,7 @@ def test_proof_synchronized_link_carryover_and_failure_reset():
         link,
         msg3,
         is_last=False,
-        packet_factory=lambda l, raw: type(
-            "P", (), {"send": lambda self=l, d=raw: self.deliver(d, len(msg3))}
-        )(),
+        packet_factory=lambda l, raw: _make_pkt(l, raw, len(msg3)),
     )
     assert pkt2.state_reset is False
 
@@ -166,13 +171,10 @@ def test_proof_synchronized_link_carryover_and_failure_reset():
         link,
         msg3,
         is_last=True,
-        packet_factory=lambda l, raw: type(
-            "P", (), {"send": lambda self=l, d=raw: self.deliver(d, len(msg3))}
-        )(),
+        packet_factory=lambda l, raw: _make_pkt(l, raw, len(msg3)),
     )
     assert pkt3.state_reset is True
     assert link.delivered_payloads == [msg1, msg2, msg3]
-
 
 def test_resolve_link_mdu_fallback():
     assert resolve_link_mdu(None, fallback_mdu=465) == 465
