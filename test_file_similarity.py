@@ -32,6 +32,7 @@ from simulation import (
     EntropyStream,
     NGramContextModel,
     OnlineContextModel,
+    benchmark_hutter_amortization,
     compare_transmission_strategies,
     decode_transmission,
     encode_transmission,
