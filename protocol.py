@@ -15,7 +15,13 @@ import struct
 import zlib
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
-from fec import ReedSolomonError, fec_decode_frame, fec_encode_frame
+from fec import (
+    ReedSolomonError,
+    erasure_decode_shards,
+    erasure_encode_shards,
+    fec_decode_frame,
+    fec_encode_frame,
+)
 
 MAGIC_BYTES = b"LN"  # Langent Network protocol identifier
 PROTOCOL_VERSION = 2
@@ -63,6 +69,9 @@ DEFAULT_STEP_WEIGHT = 16
 DEFAULT_MAX_TOTAL = 1 << 14
 DEFAULT_MAX_PACKET_SIZE = 1400
 
+# Prefix for cross-packet erasure parity frames:
+# [1 byte shard_index] [2 bytes original_stream_len (big-endian uint16)] [parity_bytes...]
+ERASURE_PARITY_HEADER = struct.Struct(">B H")
 
 class PredictiveModel(Protocol):
     """
@@ -1163,6 +1172,66 @@ class LossyWirelessChannel:
         }
         return received, stats
 
+def encode_erasure_burst(
+    fragments: Sequence[bytes],
+    parity_count: int,
+    start_seq: int = 0,
+) -> Tuple[List[bytes], List[Tuple[int, bytes]], int]:
+    """
+    Given `K` ordered wire fragments from a stream-fragmented message, pad to
+    equal shard width and generate `M = parity_count` systematic GF(2^8) parity
+    shards.
+
+    Returns:
+        (padded_data_shards, parity_frames_with_seq, original_stream_bytes)
+    """
+    k = len(fragments)
+    if k == 0 or parity_count <= 0:
+        return list(fragments), [], sum(len(f) for f in fragments)
+
+    original_len = sum(len(f) for f in fragments)
+    shard_len = max(len(f) for f in fragments)
+    padded_data = [f.ljust(shard_len, b"\x00") for f in fragments]
+    all_shards = erasure_encode_shards(padded_data, parity_count)
+
+    parity_entries: List[Tuple[int, bytes]] = []
+    for idx in range(k, k + parity_count):
+        seq = start_seq + idx
+        wire_parity = ERASURE_PARITY_HEADER.pack(idx, original_len) + all_shards[idx]
+        parity_entries.append((seq, wire_parity))
+
+    return padded_data, parity_entries, original_len
+
+
+def decode_erasure_burst(
+    data_shards_by_idx: Dict[int, bytes],
+    parity_frames: List[Tuple[int, bytes]],
+    k: int,
+    original_stream_len: int,
+) -> bytes:
+    """
+    Reconstruct the exact `original_stream_len` compressed bitstream from any
+    `>= K` surviving data and/or parity shards.
+    """
+    shard_pool: Dict[int, bytes] = dict(data_shards_by_idx)
+    expected_shard_len: Optional[int] = (
+        next(iter(shard_pool.values())) if shard_pool else None
+    )
+    expected_len = len(expected_shard_len) if expected_shard_len is not None else None
+
+    for _seq, raw_parity in parity_frames:
+        if len(raw_parity) < ERASURE_PARITY_HEADER.size:
+            continue
+        shard_idx, _orig_len = ERASURE_PARITY_HEADER.unpack_from(raw_parity, 0)
+        shard_bytes = raw_parity[ERASURE_PARITY_HEADER.size :]
+        if expected_len is None:
+            expected_len = len(shard_bytes)
+        if len(shard_bytes) == expected_len and shard_idx not in shard_pool:
+            shard_pool[shard_idx] = shard_bytes
+
+    reconstructed = erasure_decode_shards(shard_pool, k=k)
+    combined = b"".join(reconstructed)
+    return combined[:original_stream_len]
 
 def simulate_packet_transfer(
     payload: bytes,
