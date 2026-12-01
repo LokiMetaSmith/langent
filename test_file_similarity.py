@@ -253,6 +253,7 @@ def _create_model(
     llm_model: str = "local-model",
     llm_endpoint: str = "/v1/completions",
     token_stream: bool = False,
+    llm_system_prompt: str = "",
 ) -> Union[PredictiveModel, TokenPredictiveModel]:
     """Instantiate a deterministic predictive model (local n-gram/Markov or network LLM port)."""
     if model_name == "llm":
@@ -262,6 +263,7 @@ def _create_model(
             port=llm_port,
             model_name=llm_model,
             endpoint_path=llm_endpoint,
+            system_prompt=llm_system_prompt,
         )
     if model_name == "adaptive":
         return AdaptiveByteModel()
@@ -309,6 +311,26 @@ def _add_llm_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Use subword BPE token-level coding (FLAG_TOKEN_STREAM) instead of byte-by-byte coding",
     )
+    prompt_group = parser.add_mutually_exclusive_group(required=False)
+    prompt_group.add_argument(
+        "--llm-system-prompt",
+        default="",
+        help="Shared system/schema prefix prepended to LLM prompts at zero wire cost",
+    )
+    prompt_group.add_argument(
+        "--llm-system-prompt-file",
+        default=None,
+        help="Path to a UTF-8 file containing a shared schema/context prefix prepended to LLM prompts",
+    )
+
+
+def _resolve_llm_system_prompt(args: argparse.Namespace) -> str:
+    """Return the resolved LLM system/schema prefix from CLI string or file."""
+    prompt_file = getattr(args, "llm_system_prompt_file", None)
+    if prompt_file:
+        with open(prompt_file, "r", encoding="utf-8") as spf:
+            return spf.read()
+    return getattr(args, "llm_system_prompt", "") or ""
 
 
 def build_parser() -> argparse.ArgumentParser:
