@@ -179,6 +179,66 @@ class TestPredictiveSimulation:
         rand_report = benchmark_hutter_amortization(rand_msgs, prior_corpus=corpus, coder="rans")
         assert rand_report["strategies"]["ngram_prewarmed"]["break_even_vs_raw"] is None
 
+    def test_hutter_amortization_compact_lorawan_53b_mtu(self):
+        from protocol import CODER_RANS
+        from simulation import benchmark_hutter_amortization, benchmark_short_telemetry_frames
+
+        # 1. Verify benchmark_short_telemetry_frames with compact_lorawan=True at 53-byte DR1 MTU
+        compact_report = benchmark_short_telemetry_frames(
+            num_frames=30,
+            min_count=2,
+            coder=CODER_RANS,
+            max_packet_size=53,
+            compact_lorawan=True,
+        )
+        standard_report = benchmark_short_telemetry_frames(
+            num_frames=30,
+            min_count=2,
+            coder=CODER_RANS,
+            max_packet_size=53,
+            compact_lorawan=False,
+        )
+
+        compact_strats = compact_report["strategies"]
+        standard_strats = standard_report["strategies"]
+
+        # Compact 2-byte header + compress-before-fragment sharply reduces wire bytes vs 18-byte header
+        assert (
+            compact_strats["ngram_pruned_m2"]["final_wire_bytes"]
+            < standard_strats["ngram_pruned_m2"]["final_wire_bytes"]
+        )
+        # Each 256-byte frame compresses to ~33 B + 2 B compact header = 35 B (1 DR1 packet/frame)
+        assert compact_strats["ngram_pruned_m2"]["final_wire_bytes"] <= 30 * 53
+        # Pruned n-gram (5,184 B) breaks even against zlib at 53 B MTU well within 30 frames
+        be_zlib = compact_strats["ngram_pruned_m2"]["break_even_vs_zlib"]
+        assert be_zlib is not None and be_zlib <= 30
+
+        # 2. Verify benchmark_hutter_amortization directly with custom repeated messages at 53 B MTU
+        prior = (
+            b'{"node":"strat-00","seq":100,"alt_m":24100.0,"temp_c":-54.2,"status":"NOMINAL"}\n'
+            * 16
+        )
+        msgs = [
+            f'{{"node":"strat-01","seq":{200 + i},"alt_m":24200.0,"temp_c":-53.9,"status":"NOMINAL"}}\n'.encode(
+                "utf-8"
+            )
+            * 3
+            for i in range(12)
+        ]
+
+        direct_report = benchmark_hutter_amortization(
+            msgs,
+            prior_corpus=prior,
+            coder=CODER_RANS,
+            max_packet_size=53,
+            min_count=2,
+            compact_lorawan=True,
+        )
+        direct_strats = direct_report["strategies"]
+        assert direct_strats["ngram_pruned_m2"]["steady_state_bits_per_byte"] < (
+            direct_strats["zlib_per_message"]["steady_state_bits_per_byte"]
+        )
+        assert direct_strats["raw_framed"]["break_even_vs_raw"] == 1
 
 class TestStreamingRabinKarp:
     def test_streaming_matches_in_memory(self):
