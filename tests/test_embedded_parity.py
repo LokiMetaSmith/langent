@@ -38,8 +38,8 @@ def test_compile_ngram_c99_generates_valid_declarations_and_frequencies():
 
 
 def test_quantize_cdf_matches_rans_total():
-    probs = [1.0 / 256.0] * 256
-    cdf = quantize_cdf(probs, total=RANS_PROB_SCALE)
+    raw_cdf = list(range(257))
+    cdf = quantize_cdf(raw_cdf, prob_bits=RANS_PROB_BITS)
     assert cdf[0] == 0
     assert cdf[-1] == RANS_PROB_SCALE
     assert len(cdf) == 257
