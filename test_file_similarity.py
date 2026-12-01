@@ -803,6 +803,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 prior_bytes = pf.read()
 
         use_tokens = args.token_stream and args.model == "llm"
+        llm_system_prompt = _resolve_llm_system_prompt(args)
         enc_model = _create_model(
             args.model,
             prior_bytes,
@@ -812,6 +813,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             llm_model=args.llm_model,
             llm_endpoint=args.llm_endpoint,
             token_stream=use_tokens,
+            llm_system_prompt=llm_system_prompt,
         )
         dec_model = _create_model(
             args.model,
@@ -822,6 +824,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             llm_model=args.llm_model,
             llm_endpoint=args.llm_endpoint,
             token_stream=use_tokens,
+            llm_system_prompt=llm_system_prompt,
         )
         cache = None
         if args.cache_file:
