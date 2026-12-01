@@ -251,6 +251,8 @@ def _add_framing_args(parser: argparse.ArgumentParser) -> None:
     """Attach MTU packet-size and compact LoRaWAN header flags to subcommands."""
     parser.add_argument(
         "--max-packet-size",
+        "--packet-size",
+        dest="max_packet_size",
         type=int,
         default=DEFAULT_MAX_PACKET_SIZE,
         help=f"Maximum wire packet size in bytes (e.g., 53 for LoRaWAN US915 DR1; default: {DEFAULT_MAX_PACKET_SIZE})",
