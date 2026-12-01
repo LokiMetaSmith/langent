@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from export_embedded import compile_ngram_c99, export_embedded_bundle, render_rans_c99
-from protocol import RANS_TOTAL, quantize_cdf
+from protocol import RANS_PROB_SCALE, quantize_cdf
 from simulation import NGramContextModel
 
 
@@ -28,26 +28,26 @@ def test_compile_ngram_c99_generates_valid_declarations_and_frequencies():
     assert "langent_ngram_ctx_keys" in c_code
     assert "langent_ngram_ctx_freqs" in c_code
 
-    # Every frequency row must sum to RANS_TOTAL (4096)
+    # Every frequency row must sum to RANS_PROB_SCALE (4096)
     import re
 
     for match in re.finditer(r"\{([0-9U,\s]+)\}", c_code):
         vals = [int(tok.strip().rstrip("U")) for tok in match.group(1).split(",") if tok.strip()]
         if len(vals) == 256:
-            assert sum(vals) == RANS_TOTAL
+            assert sum(vals) == RANS_PROB_SCALE
 
 
 def test_quantize_cdf_matches_rans_total():
     probs = [1.0 / 256.0] * 256
-    cdf = quantize_cdf(probs, total=RANS_TOTAL)
+    cdf = quantize_cdf(probs, total=RANS_PROB_SCALE)
     assert cdf[0] == 0
-    assert cdf[-1] == RANS_TOTAL
+    assert cdf[-1] == RANS_PROB_SCALE
     assert len(cdf) == 257
 
 def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
     import json
     from export_embedded import _counts_to_freqs
-    from protocol import RANS_TOTAL, RANSEncoder, RANSDecoder, quantize_cdf
+    from protocol import RANS_PROB_SCALE, RANSEncoder, RANSDecoder, quantize_cdf
 
     message = (
         b'{"node":"strat-01","seq":105,"alt_m":24250.5,"temp_c":-53.9,"status":"NOMINAL"}\n'
@@ -66,16 +66,16 @@ def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
     for _ctx, sym_counts in raw_contexts.items():
         if not sym_counts:
             continue
-        freqs = _counts_to_freqs(dict(sym_counts), alphabet_size=256, total_scale=RANS_TOTAL)
+        freqs = _counts_to_freqs(dict(sym_counts), alphabet_size=256, total_scale=RANS_PROB_SCALE)
         total_w = sum(float(sym_counts.get(s, 0)) for s in range(256))
         probs = [float(sym_counts.get(s, 0)) / total_w for s in range(256)]
-        cdf = quantize_cdf(probs, total=RANS_TOTAL)
+        cdf = quantize_cdf(probs, total=RANS_PROB_SCALE)
         assert [cdf[i + 1] - cdf[i] for i in range(256)] == freqs
-        assert cdf[0] == 0 and cdf[-1] == RANS_TOTAL
+        assert cdf[0] == 0 and cdf[-1] == RANS_PROB_SCALE
 
     # Encode multi-byte message with Python RANSEncoder using static fallback/prior CDF
-    fallback_freqs = _counts_to_freqs({}, alphabet_size=256, total_scale=RANS_TOTAL)
-    fallback_cdf = quantize_cdf([f / RANS_TOTAL for f in fallback_freqs], total=RANS_TOTAL)
+    fallback_freqs = _counts_to_freqs({}, alphabet_size=256, total_scale=RANS_PROB_SCALE)
+    fallback_cdf = quantize_cdf([f / RANS_PROB_SCALE for f in fallback_freqs], total=RANS_PROB_SCALE)
     py_enc = RANSEncoder()
     for b in message:
         py_enc.encode_symbol(fallback_cdf[b], fallback_cdf[b + 1])
