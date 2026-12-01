@@ -249,41 +249,49 @@ class NetworkLogitClient:
         return self._parse_response(body)
         
     @staticmethod
-    def _parse_response(body: dict) -> Dict[str, float]:
+    def _extract_entries(entries: list) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_bytes = entry.get("bytes")
+            if isinstance(raw_bytes, list) and all(isinstance(b, int) and 0 <= b <= 255 for b in raw_bytes):
+                tok = bytes(raw_bytes).decode("latin-1")
+            else:
+                raw_tok = entry.get("token") if "token" in entry else entry.get("tok_str")
+                if raw_tok is None:
+                    continue
+                tok = str(raw_tok).encode("utf-8").decode("latin-1")
+
+            if "logprob" in entry:
+                out[tok] = float(entry["logprob"])
+            elif "prob" in entry and entry["prob"] > 0:
+                out[tok] = math.log(float(entry["prob"]))
+        return out
+
+    @classmethod
+    def _parse_response(cls, body: dict) -> Dict[str, float]:
         # 1. OpenAI-compatible `/v1/completions` response
         choices = body.get("choices")
         if choices and isinstance(choices, list) and isinstance(choices[0], dict):
             logprobs_obj = choices[0].get("logprobs") or {}
-
-            # 1a. Newer llama.cpp schema: logprobs.content[0].top_logprobs -> [{"token": ..., "logprob": ...}]
             content_list = logprobs_obj.get("content")
             if content_list and isinstance(content_list, list) and isinstance(content_list[0], dict):
-                entries = content_list[0].get("top_logprobs") or []
-                out: Dict[str, float] = {}
-                for entry in entries:
-                    if isinstance(entry, dict) and "token" in entry and "logprob" in entry:
-                        out[str(entry["token"])] = float(entry["logprob"])
-                if out:
-                    return out
-
-            # 1b. Classic OpenAI completions schema: logprobs.top_logprobs[0] -> {token: logprob}
+                parsed = cls._extract_entries(content_list[0].get("top_logprobs") or [])
+                if parsed:
+                    return parsed
             top_list = logprobs_obj.get("top_logprobs")
             if top_list and isinstance(top_list, list) and isinstance(top_list[0], dict):
-                return {str(tok): float(lp) for tok, lp in top_list[0].items()}
+                return {
+                    str(tok).encode("utf-8").decode("latin-1"): float(lp)
+                    for tok, lp in top_list[0].items()
+                }
 
         # 2. `llama.cpp` native `/completion` response (`completion_probabilities`)
         comp_probs = body.get("completion_probabilities")
         if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
             entries = comp_probs[0].get("top_logprobs") or comp_probs[0].get("probs") or []
-            out = {}
-            for entry in entries:
-                tok = entry.get("token") if "token" in entry else entry.get("tok_str")
-                if tok is not None:
-                    if "logprob" in entry:
-                        out[str(tok)] = float(entry["logprob"])
-                    elif "prob" in entry and entry["prob"] > 0:
-                        out[str(tok)] = math.log(float(entry["prob"]))
-            return out
+            return cls._extract_entries(entries)
 
         return {}
     def _resolve_model_name(self) -> str:
