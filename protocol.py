@@ -1,51 +1,316 @@
 """
-protocol.py - Binary Framed Network Protocol and Lossy Channel Simulator for Langent.
+protocol.py - Predictive Arithmetic Framing Protocol and Lossy Channel Simulator for Langent.
 
-Provides packet framing with CRC32 integrity verification, sequence numbers,
-and a lossy wireless transmission simulator to evaluate transmission reliability.
+Implements finite-precision integer arithmetic coding driven by a shared deterministic
+predictive model, packet-isolated coder states to prevent error propagation over lossy
+wireless links, CRC32 integrity verification, and channel simulation.
 """
 
 import random
 import struct
 import zlib
-from typing import BinaryIO, Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 MAGIC_BYTES = b"LN"  # Langent Network protocol identifier
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
-# Packet header format:
-# Magic: 2 bytes ('LN')
-# Version: 1 byte (uint8)
-# Flags: 1 byte (uint8) -> bit 0: is_last_packet, bit 1: is_token_stream
-# Sequence Number: 4 bytes (uint32)
-# Payload Length: 2 bytes (uint16)
-# Header total = 10 bytes
+# Packet header format (Version 2):
+# Magic:          2 bytes ('LN')
+# Version:        1 byte  (uint8)
+# Flags:          1 byte  (uint8)
+# Sequence Num:   4 bytes (uint32)
+# Decoded Length: 4 bytes (uint32) -> exact symbol/byte count for arithmetic decoding termination
+# Payload Length: 2 bytes (uint16) -> wire byte length of compressed payload
+# Header total  = 14 bytes
 # Followed by:
-# Payload: N bytes
+# Payload:        N bytes
 # CRC32 Checksum: 4 bytes (uint32)
-HEADER_STRUCT = struct.Struct(">2s B B I H")
+HEADER_STRUCT = struct.Struct(">2s B B I I H")
 CRC_STRUCT = struct.Struct(">I")
 
 FLAG_LAST_PACKET = 0x01
 FLAG_TOKEN_STREAM = 0x02
+FLAG_ARITHMETIC_CODED = 0x04
+FLAG_STATE_RESET = 0x08  # Coder interval (and optionally model state) resets on this packet
+
+# 32-bit integer arithmetic coding constants (Rissanen-Pasco renormalization)
+CODE_VALUE_BITS = 32
+TOP_VALUE = (1 << CODE_VALUE_BITS) - 1
+FIRST_QTR = (TOP_VALUE >> 2) + 1
+HALF = 2 * FIRST_QTR
+THIRD_QTR = 3 * FIRST_QTR
+MAX_FREQ = 1 << 16  # 16-bit quantized probability precision
+
+
+class PredictiveModel(Protocol):
+    """
+    Interface for any shared deterministic predictor (e.g., quantized neural net,
+    n-gram model, or PRNG-seeded online learner).
+
+    CRITICAL INVARIANT: Given the same sequence of observed symbols, `get_cdf()`
+    and `observe()` MUST produce bit-exact identical integer CDFs on both sender
+    and receiver.
+    """
+
+    @property
+    def vocab_size(self) -> int:
+        ...
+
+    def get_cdf(self) -> Sequence[int]:
+        """
+        Return cumulative frequencies of length `vocab_size + 1`.
+        Must satisfy: cdf[0] == 0, cdf[i] < cdf[i+1], and cdf[-1] <= MAX_FREQ.
+        """
+        ...
+
+    def observe(self, symbol: int) -> None:
+        """Deterministically update internal context/weights after encoding/decoding `symbol`."""
+        ...
+
+    def reset(self) -> None:
+        """Reset context/adaptation state to initial shared synchronization state."""
+        ...
+
+
+class AdaptiveByteModel:
+    """
+    Zero-dependency deterministic byte-level predictor (vocab=256) with online
+    Laplace-smoothed frequency adaptation. Serves as a baseline predictor and
+    demonstrates deterministic on-the-fly synchronization without weight transmission.
+    """
+
+    def __init__(self, vocab_size: int = 256, max_total: int = 1 << 14):
+        self._vocab_size = vocab_size
+        self._max_total = max_total
+        self.freqs: List[int] = [1] * vocab_size
+        self.total: int = vocab_size
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
+
+    def get_cdf(self) -> List[int]:
+        cdf = [0] * (self._vocab_size + 1)
+        running = 0
+        for i, f in enumerate(self.freqs):
+            running += f
+            cdf[i + 1] = running
+        return cdf
+
+    def observe(self, symbol: int) -> None:
+        self.freqs[symbol] += 1
+        self.total += 1
+        if self.total >= self._max_total:
+            # Periodic integer halving preserves recency bias and prevents overflow
+            new_total = 0
+            for i in range(self._vocab_size):
+                self.freqs[i] = max(1, self.freqs[i] >> 1)
+                new_total += self.freqs[i]
+            self.total = new_total
+
+    def reset(self) -> None:
+        self.freqs = [1] * self._vocab_size
+        self.total = self._vocab_size
+
+
+class ArithmeticEncoder:
+    """
+    Finite-precision 32-bit integer arithmetic encoder.
+    Maps a sequence of symbols into a compact bitstream using quantized CDFs
+    from a shared PredictiveModel, renormalizing the [low, high] interval at each step.
+    """
+
+    def __init__(self, model: PredictiveModel):
+        self.model = model
+        self.low = 0
+        self.high = TOP_VALUE
+        self.bits_to_follow = 0
+        self._bit_buffer = 0
+        self._bit_count = 0
+        self._out = bytearray()
+
+    def _emit_bit(self, bit: int) -> None:
+        self._bit_buffer = (self._bit_buffer << 1) | (bit & 1)
+        self._bit_count += 1
+        if self._bit_count == 8:
+            self._out.append(self._bit_buffer)
+            self._bit_buffer = 0
+            self._bit_count = 0
+
+    def _bit_plus_follow(self, bit: int) -> None:
+        self._emit_bit(bit)
+        while self.bits_to_follow > 0:
+            self._emit_bit(1 - bit)
+            self.bits_to_follow -= 1
+
+    def encode_symbol(self, symbol: int) -> None:
+        cdf = self.model.get_cdf()
+        total = cdf[-1]
+        if total > MAX_FREQ or total <= 0:
+            raise ValueError(f"Invalid CDF total {total}; must be in (0, {MAX_FREQ}]")
+
+        sym_low = cdf[symbol]
+        sym_high = cdf[symbol + 1]
+        if sym_high <= sym_low:
+            raise ValueError(f"Zero-probability symbol {symbol} cannot be losslessly encoded")
+
+        interval_range = self.high - self.low + 1
+        self.high = self.low + (interval_range * sym_high) // total - 1
+        self.low = self.low + (interval_range * sym_low) // total
+
+        while True:
+            if self.high < HALF:
+                self._bit_plus_follow(0)
+            elif self.low >= HALF:
+                self._bit_plus_follow(1)
+                self.low -= HALF
+                self.high -= HALF
+            elif self.low >= FIRST_QTR and self.high < THIRD_QTR:
+                self.bits_to_follow += 1
+                self.low -= FIRST_QTR
+                self.high -= FIRST_QTR
+            else:
+                break
+            self.low = (self.low << 1) & TOP_VALUE
+            self.high = ((self.high << 1) | 1) & TOP_VALUE
+
+        self.model.observe(symbol)
+
+    def finish(self) -> bytes:
+        self.bits_to_follow += 1
+        if self.low < FIRST_QTR:
+            self._bit_plus_follow(0)
+        else:
+            self._bit_plus_follow(1)
+
+        if self._bit_count > 0:
+            self._bit_buffer <<= 8 - self._bit_count
+            self._out.append(self._bit_buffer)
+            self._bit_buffer = 0
+            self._bit_count = 0
+
+        return bytes(self._out)
+
+
+class ArithmeticDecoder:
+    """
+    Finite-precision 32-bit integer arithmetic decoder.
+    Mirrors ArithmeticEncoder step-for-step using an identical PredictiveModel.
+    """
+
+    def __init__(self, model: PredictiveModel, compressed_data: bytes):
+        self.model = model
+        self.data = compressed_data
+        self._byte_idx = 0
+        self._bit_buffer = 0
+        self._bits_remaining = 0
+
+        self.low = 0
+        self.high = TOP_VALUE
+        self.value = 0
+        for _ in range(CODE_VALUE_BITS):
+            self.value = (self.value << 1) | self._read_bit()
+
+    def _read_bit(self) -> int:
+        if self._bits_remaining == 0:
+            if self._byte_idx < len(self.data):
+                self._bit_buffer = self.data[self._byte_idx]
+                self._byte_idx += 1
+            else:
+                self._bit_buffer = 0  # Zero-pad past end of stream
+            self._bits_remaining = 8
+
+        bit = (self._bit_buffer >> 7) & 1
+        self._bit_buffer = (self._bit_buffer << 1) & 0xFF
+        self._bits_remaining -= 1
+        return bit
+
+    def decode_symbol(self) -> int:
+        cdf = self.model.get_cdf()
+        total = cdf[-1]
+        interval_range = self.high - self.low + 1
+        scaled_value = ((self.value - self.low + 1) * total - 1) // interval_range
+
+        # Binary search CDF for symbol where cdf[sym] <= scaled_value < cdf[sym + 1]
+        lo, hi = 0, len(cdf) - 2
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if cdf[mid] <= scaled_value:
+                lo = mid
+            else:
+                hi = mid - 1
+        symbol = lo
+
+        sym_low = cdf[symbol]
+        sym_high = cdf[symbol + 1]
+        self.high = self.low + (interval_range * sym_high) // total - 1
+        self.low = self.low + (interval_range * sym_low) // total
+
+        while True:
+            if self.high < HALF:
+                pass
+            elif self.low >= HALF:
+                self.value -= HALF
+                self.low -= HALF
+                self.high -= HALF
+            elif self.low >= FIRST_QTR and self.high < THIRD_QTR:
+                self.value -= FIRST_QTR
+                self.low -= FIRST_QTR
+                self.high -= FIRST_QTR
+            else:
+                break
+            self.low = (self.low << 1) & TOP_VALUE
+            self.high = ((self.high << 1) | 1) & TOP_VALUE
+            self.value = ((self.value << 1) | self._read_bit()) & TOP_VALUE
+
+        self.model.observe(symbol)
+        return symbol
+
+
+def arithmetic_encode_bytes(data: bytes, model: Optional[PredictiveModel] = None) -> bytes:
+    """Compress a byte sequence into an arithmetic-coded bitstream."""
+    active_model = model if model is not None else AdaptiveByteModel()
+    encoder = ArithmeticEncoder(active_model)
+    for b in data:
+        encoder.encode_symbol(b)
+    return encoder.finish()
+
+
+def arithmetic_decode_bytes(
+    compressed_data: bytes,
+    decoded_length: int,
+    model: Optional[PredictiveModel] = None,
+) -> bytes:
+    """Decompress `decoded_length` bytes from an arithmetic-coded bitstream."""
+    if decoded_length == 0:
+        return b""
+    active_model = model if model is not None else AdaptiveByteModel()
+    decoder = ArithmeticDecoder(active_model, compressed_data)
+    return bytes(decoder.decode_symbol() for _ in range(decoded_length))
 
 
 class Packet:
     """
-    Structured packet frame with CRC32 integrity checking.
+    Structured packet frame with CRC32 integrity checking and independent coder state support.
     """
 
     def __init__(
         self,
         seq_num: int,
         payload: bytes,
+        decoded_length: Optional[int] = None,
         is_last: bool = False,
         is_token_stream: bool = False,
+        is_arithmetic_coded: bool = False,
+        state_reset: bool = True,
     ):
         self.seq_num = seq_num
         self.payload = payload
+        self.decoded_length = len(payload) if decoded_length is None else decoded_length
         self.is_last = is_last
         self.is_token_stream = is_token_stream
+        self.is_arithmetic_coded = is_arithmetic_coded
+        self.state_reset = state_reset
 
     @property
     def flags(self) -> int:
@@ -54,6 +319,10 @@ class Packet:
             f |= FLAG_LAST_PACKET
         if self.is_token_stream:
             f |= FLAG_TOKEN_STREAM
+        if self.is_arithmetic_coded:
+            f |= FLAG_ARITHMETIC_CODED
+        if self.state_reset:
+            f |= FLAG_STATE_RESET
         return f
 
     def serialize(self) -> bytes:
@@ -63,6 +332,7 @@ class Packet:
             PROTOCOL_VERSION,
             self.flags,
             self.seq_num,
+            self.decoded_length,
             len(self.payload),
         )
         body = header + self.payload
@@ -79,7 +349,9 @@ class Packet:
         if len(data) < min_len:
             raise ValueError(f"Packet data too short ({len(data)} < {min_len})")
 
-        magic, version, flags, seq_num, payload_len = HEADER_STRUCT.unpack_from(data, 0)
+        magic, version, flags, seq_num, decoded_len, payload_len = HEADER_STRUCT.unpack_from(
+            data, 0
+        )
         if magic != MAGIC_BYTES:
             raise ValueError(f"Invalid magic bytes: {magic}")
         if version != PROTOCOL_VERSION:
@@ -100,51 +372,112 @@ class Packet:
                 f"CRC32 mismatch on packet #{seq_num}: computed {hex(computed_crc)}, got {hex(received_crc)}"
             )
 
-        is_last = bool(flags & FLAG_LAST_PACKET)
-        is_token = bool(flags & FLAG_TOKEN_STREAM)
-        return cls(seq_num, payload, is_last=is_last, is_token_stream=is_token)
+        return cls(
+            seq_num=seq_num,
+            payload=payload,
+            decoded_length=decoded_len,
+            is_last=bool(flags & FLAG_LAST_PACKET),
+            is_token_stream=bool(flags & FLAG_TOKEN_STREAM),
+            is_arithmetic_coded=bool(flags & FLAG_ARITHMETIC_CODED),
+            state_reset=bool(flags & FLAG_STATE_RESET),
+        )
 
 
 def fragment_payload(
     payload: bytes,
     max_payload_per_packet: int = 1400,
     is_token_stream: bool = False,
+    use_arithmetic_coding: bool = True,
+    model: Optional[PredictiveModel] = None,
+    reset_model_per_packet: bool = True,
 ) -> List[Packet]:
     """
-    Fragments a payload byte sequence into framed Packet objects.
+    Fragments a payload into framed Packet objects.
+    When `use_arithmetic_coding=True`, each chunk is independently arithmetic-coded
+    with `state_reset=True` so packet drops over wireless links do not corrupt
+    subsequent packets.
     """
     if not payload:
-        return [Packet(0, b"", is_last=True, is_token_stream=is_token_stream)]
+        return [
+            Packet(
+                0,
+                b"",
+                decoded_length=0,
+                is_last=True,
+                is_token_stream=is_token_stream,
+                is_arithmetic_coded=use_arithmetic_coding,
+                state_reset=True,
+            )
+        ]
 
+    active_model = model if model is not None else AdaptiveByteModel()
     packets: List[Packet] = []
     total_len = len(payload)
     seq = 0
+
     for offset in range(0, total_len, max_payload_per_packet):
-        chunk = payload[offset : offset + max_payload_per_packet]
+        raw_chunk = payload[offset : offset + max_payload_per_packet]
         is_last = (offset + max_payload_per_packet) >= total_len
-        packets.append(Packet(seq, chunk, is_last=is_last, is_token_stream=is_token_stream))
+
+        if use_arithmetic_coding:
+            if reset_model_per_packet:
+                active_model.reset()
+            wire_payload = arithmetic_encode_bytes(raw_chunk, model=active_model)
+        else:
+            wire_payload = raw_chunk
+
+        packets.append(
+            Packet(
+                seq_num=seq,
+                payload=wire_payload,
+                decoded_length=len(raw_chunk),
+                is_last=is_last,
+                is_token_stream=is_token_stream,
+                is_arithmetic_coded=use_arithmetic_coding,
+                state_reset=reset_model_per_packet,
+            )
+        )
         seq += 1
 
     return packets
 
 
-def reassemble_packets(packets: List[Packet]) -> bytes:
+def decode_packet_payload(
+    pkt: Packet,
+    model: Optional[PredictiveModel] = None,
+) -> bytes:
+    """Decode a single Packet's payload (decompressing if arithmetic-coded)."""
+    if not pkt.is_arithmetic_coded:
+        return pkt.payload
+
+    active_model = model if model is not None else AdaptiveByteModel()
+    if pkt.state_reset:
+        active_model.reset()
+    return arithmetic_decode_bytes(
+        pkt.payload, decoded_length=pkt.decoded_length, model=active_model
+    )
+
+
+def reassemble_packets(
+    packets: List[Packet],
+    model: Optional[PredictiveModel] = None,
+) -> bytes:
     """
-    Reassembles ordered packets into original payload bytes.
+    Reassembles and decodes ordered packets into original payload bytes.
     Verifies sequential order.
     """
     if not packets:
         return b""
 
-    # Sort packets by sequence number
     sorted_pkts = sorted(packets, key=lambda p: p.seq_num)
 
-    # Check for missing packets
     for i, pkt in enumerate(sorted_pkts):
         if pkt.seq_num != i:
             raise ValueError(f"Missing packet sequence: expected #{i}, found #{pkt.seq_num}")
 
-    return b"".join(p.payload for p in sorted_pkts)
+    active_model = model if model is not None else AdaptiveByteModel()
+    decoded_chunks = [decode_packet_payload(pkt, model=active_model) for pkt in sorted_pkts]
+    return b"".join(decoded_chunks)
 
 
 class LossyWirelessChannel:
@@ -174,12 +507,10 @@ class LossyWirelessChannel:
         corrupted_count = 0
 
         for frame in raw_frames:
-            # Check for packet drop
             if self.rng.random() < self.drop_rate:
                 dropped_count += 1
                 continue
 
-            # Check for bit/byte corruption
             frame_data = bytearray(frame)
             if self.rng.random() < self.corruption_rate and len(frame_data) > 0:
                 corrupted_count += 1
@@ -202,13 +533,25 @@ def simulate_packet_transfer(
     drop_rate: float = 0.0,
     corruption_rate: float = 0.0,
     max_packet_size: int = 1400,
+    use_arithmetic_coding: bool = True,
+    encoder_model: Optional[PredictiveModel] = None,
+    decoder_model: Optional[PredictiveModel] = None,
     seed: Optional[int] = None,
 ) -> Dict[str, Union[int, float, bool]]:
     """
-    Simulates sending a payload over a lossy framed packet channel.
+    Simulates encoding, framing, and sending a payload over a lossy wireless channel,
+    evaluating both compression efficiency (bits/byte) and block-isolated recovery.
     """
-    packets = fragment_payload(payload, max_payload_per_packet=max_packet_size)
+    packets = fragment_payload(
+        payload,
+        max_payload_per_packet=max_packet_size,
+        use_arithmetic_coding=use_arithmetic_coding,
+        model=encoder_model,
+        reset_model_per_packet=True,
+    )
     wire_frames = [pkt.serialize() for pkt in packets]
+    compressed_payload_bytes = sum(len(pkt.payload) for pkt in packets)
+    total_wire_bytes = sum(len(frame) for frame in wire_frames)
 
     channel = LossyWirelessChannel(
         drop_rate=drop_rate, corruption_rate=corruption_rate, seed=seed
@@ -225,23 +568,40 @@ def simulate_packet_transfer(
         except ValueError:
             crc_errors += 1
 
-    can_reconstruct = False
-    reassembled_data = b""
+    # Because each packet resets coder state, valid packets can still be decoded
+    # independently even when sibling packets are dropped.
+    dec_model = decoder_model if decoder_model is not None else AdaptiveByteModel()
+    recovered_bytes = 0
+    for pkt in sorted(valid_packets, key=lambda p: p.seq_num):
+        decoded_chunk = decode_packet_payload(pkt, model=dec_model)
+        recovered_bytes += len(decoded_chunk)
 
+    can_reconstruct = False
     try:
-        reassembled_data = reassemble_packets(valid_packets)
+        reassembled_data = reassemble_packets(
+            valid_packets,
+            model=decoder_model if decoder_model is not None else AdaptiveByteModel(),
+        )
         if len(valid_packets) == len(packets) and reassembled_data == payload:
             can_reconstruct = True
     except ValueError:
         can_reconstruct = False
 
+    bits_per_input_byte = (
+        (compressed_payload_bytes * 8.0 / len(payload)) if len(payload) > 0 else 0.0
+    )
+
     return {
-        "payload_bytes": len(payload),
+        "raw_payload_bytes": len(payload),
+        "compressed_payload_bytes": compressed_payload_bytes,
+        "total_wire_bytes": total_wire_bytes,
+        "bits_per_input_byte": round(bits_per_input_byte, 4),
         "total_packets": len(packets),
         "packets_sent": channel_stats["total_sent"],
         "packets_dropped": channel_stats["dropped"],
         "packets_corrupted": channel_stats["corrupted"],
         "crc_errors_detected": crc_errors,
         "valid_packets_received": len(valid_packets),
+        "recovered_payload_bytes": recovered_bytes,
         "reconstructed_successfully": can_reconstruct,
     }
