@@ -214,6 +214,7 @@ int main(void) {{
     uint8_t decoded[256];
     assert(msg_len <= sizeof(decoded));
     for (size_t i = 0U; i < msg_len; ++i) {{
+        uint32_t dec_before = dec.state;
         uint16_t slot = langent_rans_dec_get(&dec);
         uint8_t found = 0U;
         for (uint16_t s = 0U; s < 256U; ++s) {{
@@ -235,7 +236,7 @@ int main(void) {{
             (unsigned)slot,
             (unsigned)start,
             (unsigned)freq,
-            (unsigned)before_state,
+            (unsigned)dec_before,
             (unsigned)dec.state,
             dec.pos
         );
