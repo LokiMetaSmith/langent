@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from export_embedded import compile_ngram_c99, export_embedded_bundle, render_rans_c99
-from protocol import RANS_PROB_SCALE, quantize_cdf
+from protocol import RANS_PROB_BITS, RANS_PROB_SCALE, RANSDecoder, RANSEncoder, quantize_cdf
 from simulation import NGramContextModel
 
 
