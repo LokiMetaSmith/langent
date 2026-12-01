@@ -275,7 +275,34 @@ def build_parser() -> argparse.ArgumentParser:
     file_parser.add_argument(
         "--target", "-t", required=True, help="Path to target file"
     )
-
+    
+    # amortize subcommand (Hutter total-cost amortization benchmark)
+    amortize_parser = subparsers.add_parser(
+        "amortize",
+        help="Benchmark Hutter total-cost amortization (wire bytes + model footprint) across repeated sessions.",
+    )
+    amortize_parser.add_argument(
+        "--target", "-t", required=True, help="Message payload file to transmit repeatedly"
+    )
+    amortize_parser.add_argument(
+        "--prior-file",
+        default=None,
+        help="Optional shared reference corpus to pre-warm base models (incurs model_footprint_bytes)",
+    )
+    amortize_parser.add_argument(
+        "--repeats",
+        "-n",
+        type=int,
+        default=50,
+        help="Number of sequential message transmissions to simulate (default: 50)",
+    )
+    amortize_parser.add_argument(
+        "--coder",
+        choices=["arithmetic", "rans"],
+        default="rans",
+        help="Entropy coder backend: 'arithmetic' or 'rans' (default: rans)",
+    )
+    
     # rabin subcommand
     rabin_parser = subparsers.add_parser(
         "rabin", help="Search for a pattern or file in capture data using Rabin-Karp."
@@ -535,6 +562,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Total delta: {delta}, opcodes: {len(opcodes)}")
         return 0
 
+    if args.command == "amortize":
+        with open(args.target, "rb") as tf:
+            msg = tf.read()
+        prior_bytes = b""
+        if args.prior_file:
+            with open(args.prior_file, "rb") as pf:
+                prior_bytes = pf.read()
+
+        messages = [msg] * max(1, args.repeats)
+        report = benchmark_hutter_amortization(
+            messages,
+            prior_corpus=prior_bytes or None,
+            coder=args.coder,
+        )
+        print("=== Hutter Total-Cost Amortization Report ===")
+        print(
+            f"Messages: {report['message_count']} | "
+            f"Msg Size: {len(msg)} B | "
+            f"Total Raw: {report['total_raw_bytes']} B"
+        )
+        print(
+            f"{'Strategy':<20} {'Model(B)':>10} {'Wire(B)':>10} {'Total(B)':>10} "
+            f"{'Amort b/B':>10} {'BE Raw':>8} {'BE zlib':>8}"
+        )
+        strategies: dict = report["strategies"]  # type: ignore[assignment]
+        for s_name, m in strategies.items():
+            be_raw = str(m["break_even_vs_raw"]) if m["break_even_vs_raw"] is not None else "Never"
+            be_zlib = str(m["break_even_vs_zlib"]) if m["break_even_vs_zlib"] is not None else "Never"
+            print(
+                f"{s_name:<20} {m['model_footprint_bytes']:>10} {m['final_wire_bytes']:>10} "
+                f"{m['final_total_cost_bytes']:>10} {m['amortized_bits_per_byte']:>10.4f} "
+                f"{be_raw:>8} {be_zlib:>8}"
+            )
+        return 0
+    
     if args.command == "rabin":
         if args.pattern is not None:
             pattern_bytes = args.pattern.encode("utf-8")
