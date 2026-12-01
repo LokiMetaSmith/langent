@@ -5,7 +5,7 @@
 - [x] Modernize code to Python 3 with strict binary mode (`bytes`) support.
 - [x] Replace hardcoded paths (`C:\Users\Owner\...`) with flexible `argparse` CLI subcommands (`downloads`, `file`, `rabin`).
 - [x] Harden Rabin-Karp pattern matcher for arbitrary binary streams and handle edge cases (empty strings/patterns, pattern > text).
-- [x] Implement comprehensive unit and integration test suite using `pytest` across all core modules.
+- [x] Implement comprehensive unit and integration test suite using `pytest` across all core modules (`tests/`).
 - [x] Implement legacy Entropy Transmission Simulation (`simulation.py`) with `simulate` CLI command to empirically benchmark (and falsify) uniform-entropy pointer compression.
 - [x] Implement constant-memory streaming Rabin-Karp search (`stream_rabin_karp_matcher` and `--stream` flag) for large captures.
 - [x] Implement standard packaging with `pyproject.toml` providing the `langent` console executable.
@@ -13,16 +13,25 @@
 - [x] Implement XOR Stream Cipher and Environmental Noise Divergence Simulator (`xor_stream.py` and `xor` CLI subcommand) demonstrating physical RF noise divergence vs. predictive residual entropy collapse (`--predictive`).
 - [x] Upgrade `protocol.py` (v2) with a finite-precision 32-bit integer `ArithmeticEncoder`/`ArithmeticDecoder` (Rissanen–Pasco renormalization), pluggable `PredictiveModel` interface, `AdaptiveByteModel`, and per-packet `state_reset` isolation over lossy wireless links.
 - [x] Upgrade `cdc.py` with `SharedContextCache` and `encode_cdc_packets` to align arithmetic coder resets along shift-resilient content-defined boundaries and deduplicate shared structured history.
-- [x] Add `OnlineContextModel` (deterministic Order-1 Markov predictor with zero-weight-transfer online adaptation), `run_predictive_simulation`, `compare_transmission_strategies`, and the `predict` CLI subcommand.
-- [x] Revise `README.md` to document the information-theoretic critique of uniform-entropy indexing and specify the predictive arithmetic coding architecture.
+- [x] Add `OnlineContextModel` (deterministic Order-1 Markov predictor with zero-weight-transfer online adaptation) and `NGramContextModel` (sparse Order-4 variable-order predictor with corpus pre-warming and frequency pruning), `run_predictive_simulation`, `compare_transmission_strategies`, and the `predict` CLI subcommand.
+- [x] **rANS (Range Asymmetric Numeral Systems) Backend:** Implement integer-state `RANSEncoder` and `RANSDecoder` with deterministic CDF quantization (`quantize_cdf`) in `protocol.py` (`--coder rans`).
+- [x] **Sliding-Window Cross-Packet Context Synchronization:** Support multi-packet model state carryover (`state_reset=False`) paired with periodic keyframe resets (`--keyframe-interval`) in `protocol.py` and `channel` CLI subcommand.
+- [x] **Forward Error Correction (FEC):** Implement Reed-Solomon block coding (`fec.py`) integrated into `Packet` framing and `LossyWirelessChannel` (`--fec-nsym`), including automatic MTU parity reservation (`_max_frame_bytes_for_fec`) so post-FEC wire frames never exceed `--max-packet-size`.
+- [x] **Hutter-Style Total Footprint Accounting:** Implement `benchmark_hutter_amortization` and `benchmark_short_telemetry_frames` in `simulation.py` plus the `amortize` CLI subcommand tracking `model_footprint_bytes + cumulative_wire_bytes` and break-even transmission counts.
+- [x] **Network-Port LLM Predictor & Subword Token Streams (`llm_predictor.py`):** Implement `LLMPredictiveModel` (byte-level) and `LLMTokenPredictiveModel` (subword BPE with `FLAG_TOKEN_STREAM`), supporting `/completion` (`llama.cpp`) and `/v1/completions` endpoints plus zero-wire out-of-band schema priming (`--llm-system-prompt` / `--llm-system-prompt-file`).
+- [x] **2-Byte Compact LoRaWAN Framing (`--compact-lorawan`):** Implement `FLAG_COMPACT_HEADER` (`[flags, seq]`) and stream-level compress-before-fragment MTU slicing (`FLAG_STREAM_FRAGMENT`), achieving **37.9 B/frame** (**1.1844 bits/byte**, single-packet US915 DR1 delivery within the 53-byte MTU) with `Qwen3.5-9B-Q4_K_M`.
+- [x] Revise `README.md` with the information-theoretic critique, predictive coding architecture, LoRaWAN US915 DR1 benchmark results, and CLI quickstart examples.
+
+---
 
 ## Future Roadmap & Architectural Enhancements
-- [ ] **rANS (Range Asymmetric Numeral Systems) Backend:** Add an integer-state rANS coder alongside `ArithmeticEncoder`/`ArithmeticDecoder` in `protocol.py` for higher-throughput encoding/decoding on constrained hardware.
-- [ ] **Quantized Neural / Small LM Predictor Plugin:** Implement a deterministic, fixed-point quantized neural predictor (e.g., byte-level RNN or compact transformer) conforming to `PredictiveModel` with bit-exact integer CDF output across CPU/GPU architectures.
-- [ ] **Forward Error Correction (FEC):** Add Reed-Solomon or LDPC block coding to `protocol.py` / `LossyWirelessChannel` so minor RF bit corruptions are repaired before CRC32 validation rather than dropping the entire packet.
-- [ ] **Hutter-Style Total Footprint Accounting:** Extend `compare_transmission_strategies` in `simulation.py` to report total amortized system cost (`compressed_wire_bytes + serialized_model_bytes`) across multi-message sessions.
-- [ ] **Sliding-Window Cross-Packet Context Synchronization:** Support optional multi-packet model state carryover (`state_reset=False`) paired with ACK/NACK retransmission framing when operating over semi-reliable links.
 
+- [ ] **`llama.cpp` KV-Cache Prefix Reuse (`cache_prompt: true`):** Pass `"cache_prompt": true` (and optional slot pinning) in `LLMPredictiveModel` / `LLMTokenPredictiveModel` requests so the static `--llm-system-prompt` schema prefix is evaluated once and reused across every subsequent step.
+- [ ] **Cross-Packet $K$-of-$N$ Erasure Coding (`fec.py` + `protocol.py`):** Add systematic $\text{GF}(2^8)$ erasure coding across `FLAG_STREAM_FRAGMENT` multi-packet bursts so a multi-fragment transfer (e.g., US915 DR0 `11 B` MTU) recovers from dropped packets without LoRaWAN uplink ARQ retries.
+- [ ] **Embedded C99 / `no_std` Rust Static N-Gram Codec:** Export a pruned `NGramContextModel` (`~5.2 KB`) to a zero-allocation C99 `const` table and integer-only `rANS` encoder/decoder for STM32 / ESP32-S3 + SX1262 end nodes, verified bit-exact against `protocol.py`.
+- [ ] **ACK-Synchronized Rolling Context Window:** Key the shared predictor's context prefix off the last confirmed LoRaWAN `FCnt` ACK (or a 1-byte context epoch ID) to carry state across consecutive telemetry frames while safely falling back to the static schema prior on missed ACKs.
+- [ ] **LoRaWAN Regional ADR & Time-on-Air / Energy Profiler (`simulation.py`):** Add regional presets (`--lora-region US915 --dr 1`, `EU868`, etc.) that enforce regional MTU limits, compute exact LoRa symbol Time-on-Air (ms) and SX1262 transmit energy ($\text{mJ}$), flag FCC 400 ms dwell-time violations, and adapt `fec_nsym` to channel PER.
+- [ ] **Live Radio / Mesh Transport Adapter (`transport.py`):** Bridge serialized `Packet` frames over USB serial KISS framing or Reticulum/LXMF packets for benchtop RF testing between physical sub-GHz LoRa transceivers.
 The next high-leverage additions fall into four categories that turn Langent from a working simulation into a realistic wireless protocol prototype:
 
 ### 1. Real Predictive Power (Pushing Under 1–2 Bits/Byte)
