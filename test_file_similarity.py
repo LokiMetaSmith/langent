@@ -697,11 +697,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "amortize":
         extra_models = []
         if args.include_llm:
+            llm_system_prompt = _resolve_llm_system_prompt(args)
             llm_tok_model = LLMTokenPredictiveModel(
                 host=args.llm_host,
                 port=args.llm_port,
                 model_name=args.llm_model,
                 endpoint_path=args.llm_endpoint,
+                system_prompt=llm_system_prompt,
                 footprint_bytes=args.llm_footprint,
             )
             extra_models.append(("llm_subword", llm_tok_model, args.llm_footprint))
