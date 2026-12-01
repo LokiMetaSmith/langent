@@ -490,7 +490,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--seed", type=int, default=42, help="PRNG seed for channel/baseline comparison (default: 42)"
     )
     _add_llm_args(predict_parser)
+    predict_parser.add_argument(
+        "--coder",
+        choices=["arithmetic", "rans"],
+        default="arithmetic",
+        help="Entropy coder backend: 'arithmetic' or 'rans' (default: arithmetic)",
+    )
 
+    
     # xor subcommand
     xor_parser = subparsers.add_parser(
         "xor",
@@ -783,6 +790,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             drop_rate=args.drop_rate,
             corruption_rate=args.corruption_rate,
             seed=args.seed,
+            coder=args.coder,
+            is_token_stream=use_tokens,
         )
         print("=== Predictive Arithmetic Coding Simulation Report ===")
         print(f"Model / Prior Bytes:   {args.model} / {len(prior_bytes)}")
