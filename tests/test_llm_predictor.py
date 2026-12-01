@@ -136,6 +136,50 @@ def test_llm_subword_token_stream_reduces_calls_and_compresses():
         server.server_close()
 
 
+def test_amortize_with_llm_token_stream_side_by_side(tmp_path, capsys):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockLLMHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        prior = tmp_path / "prior.json"
+        prior.write_bytes(_TELEMETRY_LINE.encode("utf-8") * 12)
+        target = tmp_path / "msg.json"
+        target.write_bytes(_TELEMETRY_LINE.encode("utf-8") * 6)
+
+        ret = main(
+            [
+                "amortize",
+                "-t",
+                str(target),
+                "--prior-file",
+                str(prior),
+                "--min-count",
+                "2",
+                "-n",
+                "10",
+                "--coder",
+                "rans",
+                "--include-llm",
+                "--llm-host",
+                "127.0.0.1",
+                "--llm-port",
+                str(port),
+                "--llm-footprint",
+                "1024",
+            ]
+        )
+        assert ret == 0
+        out = capsys.readouterr().out
+        assert "=== Hutter Total-Cost Amortization Report ===" in out
+        assert "ngram_pruned_m2" in out
+        assert "llm_subword" in out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_cli_channel_with_llm_port(tmp_path, capsys):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockLLMHandler)
     port = server.server_address[1]
