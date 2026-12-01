@@ -254,6 +254,31 @@ class TestStreamingRabinKarp:
         assert list(stream_rabin_karp_matcher(io.BytesIO(b"ab"), b"abc")) == []
         assert list(stream_rabin_karp_matcher(io.BytesIO(b"abc"), b"")) == []
 
+class TestLoRaWANADRAndSX1262Profiling:
+    def test_lorawan_regional_presets_and_mtu(self):
+        from simulation import get_lorawan_profile
+
+        us_dr0 = get_lorawan_profile("US915", 0)
+        us_dr1 = get_lorawan_profile("US915", 1)
+        eu_dr0 = get_lorawan_profile("EU868", 0)
+
+        assert us_dr0.sf == 10 and us_dr0.max_frm_payload == 11 and us_dr0.dwell_limit_ms == 400.0
+        assert us_dr1.sf == 9 and us_dr1.max_frm_payload == 53
+        assert eu_dr0.sf == 12 and eu_dr0.max_frm_payload == 51 and eu_dr0.duty_cycle == 0.01
+
+    def test_sx1262_toa_and_energy_single_vs_multi_packet(self):
+        from simulation import profile_lorawan_transmission
+
+        # Single 38-byte compact frame vs 6x 53-byte raw fragments on US915 DR1
+        single_prof = profile_lorawan_transmission([38], region="US915", dr=1, tx_power_dbm=20.0)
+        multi_prof = profile_lorawan_transmission(
+            [53, 53, 53, 53, 53, 18], region="US915", dr=1, tx_power_dbm=20.0
+        )
+
+        assert single_prof["any_mtu_exceeded"] is False
+        assert single_prof["any_dwell_violation"] is False
+        assert single_prof["total_time_on_air_ms"] < multi_prof["total_time_on_air_ms"]
+        assert single_prof["total_energy_mj"] < multi_prof["total_energy_mj"]
 
 class TestExtendedCLI:
     def test_cli_streaming_rabin(self, tmp_path, capsys):
