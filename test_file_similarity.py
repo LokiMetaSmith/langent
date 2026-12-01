@@ -645,6 +645,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Minimum transition count to retain when pre-warming NGramContextModel (default: 1)",
     )
+    channel_parser.add_argument(
+        "--erasure-parity",
+        type=int,
+        default=0,
+        help="Number of systematic GF(2^8) cross-packet erasure parity shards for stream fragments",
+    )
     _add_llm_args(channel_parser)
     _add_framing_args(channel_parser)
 
@@ -960,6 +966,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             reset_model_per_packet=(args.keyframe_interval == 0),
             keyframe_interval=args.keyframe_interval,
             fec_nsym=args.fec_nsym,
+            erasure_parity=args.erasure_parity,
             is_token_stream=use_tokens,
             compact_lorawan=args.compact_lorawan,
             compress_before_fragment=args.compact_lorawan,
