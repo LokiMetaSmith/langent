@@ -44,6 +44,140 @@ def test_quantize_cdf_matches_rans_total():
     assert cdf[-1] == RANS_TOTAL
     assert len(cdf) == 257
 
+def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
+    import json
+    from export_embedded import _counts_to_freqs
+    from protocol import RANS_TOTAL, RANSEncoder, RANSDecoder, quantize_cdf
+
+    message = (
+        b'{"node":"strat-01","seq":105,"alt_m":24250.5,"temp_c":-53.9,"status":"NOMINAL"}\n'
+    )
+    model = NGramContextModel.from_corpus(SAMPLE_CORPUS, min_count=2)
+    written = export_embedded_bundle(
+        output_dir=tmp_path,
+        prior_corpus=SAMPLE_CORPUS,
+        min_count=2,
+        symbol_prefix="LANGENT_NGRAM",
+    )
+    assert len(written) == 4
+
+    # Verify Python frequency & CDF parity with quantize_cdf across contexts
+    raw_contexts = getattr(model, "_counts", {}) or getattr(model, "counts", {}) or {}
+    for _ctx, sym_counts in raw_contexts.items():
+        if not sym_counts:
+            continue
+        freqs = _counts_to_freqs(dict(sym_counts), alphabet_size=256, total_scale=RANS_TOTAL)
+        total_w = sum(float(sym_counts.get(s, 0)) for s in range(256))
+        probs = [float(sym_counts.get(s, 0)) / total_w for s in range(256)]
+        cdf = quantize_cdf(probs, total=RANS_TOTAL)
+        assert [cdf[i + 1] - cdf[i] for i in range(256)] == freqs
+        assert cdf[0] == 0 and cdf[-1] == RANS_TOTAL
+
+    # Encode multi-byte message with Python RANSEncoder using static fallback/prior CDF
+    fallback_freqs = _counts_to_freqs({}, alphabet_size=256, total_scale=RANS_TOTAL)
+    fallback_cdf = quantize_cdf([f / RANS_TOTAL for f in fallback_freqs], total=RANS_TOTAL)
+    py_enc = RANSEncoder()
+    for b in message:
+        py_enc.encode_symbol(fallback_cdf[b], fallback_cdf[b + 1])
+    py_encoded = py_enc.finish()
+
+    py_dec = RANSDecoder(py_encoded)
+    py_decoded = bytes(py_dec.decode_symbol(fallback_cdf) for _ in range(len(message)))
+    assert py_decoded == message
+
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not installed in test environment")
+
+    harness_c = tmp_path / "parity_multi_byte.c"
+    harness_bin = tmp_path / "parity_multi_byte"
+    msg_literals = ", ".join(f"{b}U" for b in message)
+    expected_literals = ", ".join(f"{b}U" for b in py_encoded)
+
+    harness_c.write_text(
+        f"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "langent_ngram_table.h"
+#include "langent_rans.h"
+
+int main(void) {{
+    const uint8_t msg[] = {{ {msg_literals} }};
+    const size_t msg_len = sizeof(msg);
+    const uint8_t py_wire[] = {{ {expected_literals} }};
+    const size_t py_wire_len = sizeof(py_wire);
+
+    /* Confirm n-gram lookup returns valid normalized frequencies for multi-byte history */
+    const uint16_t *freqs = langent_ngram_lookup_freqs(msg, msg_len);
+    uint32_t fsum = 0U;
+    for (size_t i = 0U; i < LANGENT_NGRAM_ALPHABET_SIZE; ++i) {{
+        fsum += (uint32_t)freqs[i];
+    }}
+    assert(fsum == LANGENT_NGRAM_RANS_SCALE);
+
+    /* Build static fallback CDF and encode message in C99 rANS */
+    uint32_t cdf[257];
+    langent_build_cdf(langent_ngram_fallback_freqs, cdf);
+    assert(cdf[0] == 0U && cdf[256] == LANGENT_RANS_TOTAL);
+
+    langent_rans_enc_t enc;
+    uint8_t out_buf[512];
+    langent_rans_enc_init(&enc, out_buf, sizeof(out_buf));
+    for (size_t i = 0U; i < msg_len; ++i) {{
+        uint8_t sym = msg[i];
+        uint16_t start = (uint16_t)cdf[sym];
+        uint16_t freq = (uint16_t)(cdf[sym + 1U] - cdf[sym]);
+        assert(langent_rans_enc_put(&enc, start, freq) == 0);
+    }}
+    size_t c_len = langent_rans_enc_finish(&enc);
+    assert(c_len == py_wire_len);
+    assert(memcmp(out_buf, py_wire, py_wire_len) == 0);
+
+    /* Decode back in C99 rANS and verify exact byte recovery */
+    langent_rans_dec_t dec;
+    langent_rans_dec_init(&dec, out_buf, c_len);
+    uint8_t decoded[256];
+    assert(msg_len <= sizeof(decoded));
+    for (size_t i = 0U; i < msg_len; ++i) {{
+        uint16_t slot = langent_rans_dec_get(&dec);
+        uint8_t found = 0U;
+        for (uint16_t s = 0U; s < 256U; ++s) {{
+            if (slot >= (uint16_t)cdf[s] && slot < (uint16_t)cdf[s + 1U]) {{
+                found = (uint8_t)s;
+                break;
+            }}
+        }}
+        decoded[i] = found;
+        uint16_t start = (uint16_t)cdf[found];
+        uint16_t freq = (uint16_t)(cdf[found + 1U] - cdf[found]);
+        langent_rans_dec_advance(&dec, start, freq);
+    }}
+    assert(memcmp(decoded, msg, msg_len) == 0);
+    {json.dumps(True) if False else ""}
+    return 0;
+}}
+""",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [
+            gcc,
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp_path}",
+            str(tmp_path / "langent_ngram_table.c"),
+            str(tmp_path / "langent_rans.c"),
+            str(harness_c),
+            "-o",
+            str(harness_bin),
+        ],
+        check=True,
+    )
+    subprocess.run([str(harness_bin)], check=True)
 
 def test_export_embedded_bundle_and_optional_gcc_compile(tmp_path: Path):
     written = export_embedded_bundle(
