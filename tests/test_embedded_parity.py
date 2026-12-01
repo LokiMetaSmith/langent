@@ -97,16 +97,32 @@ def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
 
     # Encode and decode multi-byte message in Python using static fallback CDF
     fallback_freqs = _counts_to_freqs({}, alphabet_size=256, total_scale=RANS_PROB_SCALE)
+    assert len(fallback_freqs) == 256
+    assert sum(fallback_freqs) == RANS_PROB_SCALE
     fallback_cdf = _to_quantized_cdf(fallback_freqs)
 
     py_enc = RANSEncoder(_StaticCDFModel(fallback_cdf))
-    for b in message:
+    for i, b in enumerate(message):
         py_enc.encode_symbol(b)
+        s, f = py_enc._steps[-1]
+        print(f"[PY ENC] step={i} sym={b} (0x{b:02x}) start={s} freq={f}")
     py_encoded = py_enc.finish()
+    print(f"[PY ENC] finish len={len(py_encoded)} hex={py_encoded.hex()}")
 
     py_dec = RANSDecoder(_StaticCDFModel(fallback_cdf), py_encoded)
-    py_decoded = bytes(py_dec.decode_symbol() for _ in range(len(message)))
-    assert py_decoded == message
+    decoded_bytes = []
+    for i in range(len(message)):
+        pre_x = py_dec.x
+        slot = pre_x & (RANS_PROB_SCALE - 1)
+        sym = py_dec.decode_symbol()
+        s = fallback_cdf[sym]
+        f = fallback_cdf[sym + 1] - s
+        print(
+            f"[PY DEC] step={i} sym={sym} (0x{sym:02x}) slot={slot} "
+            f"start={s} freq={f} x_before=0x{pre_x:08x} x_after=0x{py_dec.x:08x}"
+        )
+        decoded_bytes.append(sym)
+    py_decoded = bytes(decoded_bytes)    assert py_decoded == message
 
     gcc = shutil.which("gcc")
     if gcc is None:
@@ -152,9 +168,23 @@ int main(void) {{
         uint8_t sym = msg[i];
         uint16_t start = (uint16_t)cdf[sym];
         uint16_t freq = (uint16_t)(cdf[sym + 1U] - cdf[sym]);
+        uint32_t before_state = enc.state;
         assert(langent_rans_enc_put(&enc, start, freq) == 0);
+        fprintf(
+            stderr,
+            "[C ENC] step=%zu sym=%u (0x%02x) start=%u freq=%u state_before=0x%08x state_after=0x%08x pos=%zu\\n",
+            i,
+            (unsigned)sym,
+            (unsigned)sym,
+            (unsigned)start,
+            (unsigned)freq,
+            (unsigned)before_state,
+            (unsigned)enc.state,
+            enc.pos
+        );
     }}
     size_t c_len = langent_rans_enc_finish(&enc);
+    fprintf(stderr, "[C ENC] finish c_len=%zu py_wire_len=%zu\\n", c_len, py_wire_len);
 
     if (c_len != py_wire_len) {{
         fprintf(stderr, "length mismatch: c_len=%zu py_wire_len=%zu\\n", c_len, py_wire_len);
@@ -195,6 +225,19 @@ int main(void) {{
         uint16_t start = (uint16_t)cdf[found];
         uint16_t freq = (uint16_t)(cdf[found + 1U] - cdf[found]);
         langent_rans_dec_advance(&dec, start, freq);
+        fprintf(
+            stderr,
+            "[C DEC] step=%zu sym=%u (0x%02x) slot=%u start=%u freq=%u state_before=0x%08x state_after=0x%08x pos=%zu\\n",
+            i,
+            (unsigned)found,
+            (unsigned)found,
+            (unsigned)slot,
+            (unsigned)start,
+            (unsigned)freq,
+            (unsigned)before_state,
+            (unsigned)dec.state,
+            dec.pos
+        );
     }}
     assert(memcmp(decoded, msg, msg_len) == 0);
     return 0;
