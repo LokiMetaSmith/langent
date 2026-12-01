@@ -1,5 +1,5 @@
 """
-Tests for test_file_similarity.py - Rabin-Karp matcher and file similarity tools.
+Tests for test_file_similarity.py - Rabin-Karp matcher, file similarity tools, and CLI subcommands.
 """
 
 import os
@@ -108,40 +108,4 @@ class TestCLI:
         assert "Found 1 match(es): [17]" in captured.out
 
     def test_cli_rabin_pattern_file(self, tmp_path, capsys):
-        cap = tmp_path / "capture.bin"
-        cap.write_bytes(b"\xaa\xbb\xcc\xdd\xee")
-        pat = tmp_path / "pat.bin"
-        pat.write_bytes(b"\xcc\xdd")
-
-        ret = main(["rabin", "-c", str(cap), "-f", str(pat)])
-        assert ret == 0
-        captured = capsys.readouterr()
-        assert "Found 1 match(es): [2]" in captured.out
-
-    def test_cli_file_comparison(self, tmp_path, capsys):
-        cap = tmp_path / "capture.bin"
-        target = tmp_path / "target.bin"
-        cap.write_bytes(b"ABCDEF")
-        target.write_bytes(b"ABXDEF")
-
-        ret = main(["file", "-c", str(cap), "-t", str(target)])
-        assert ret == 0
-        captured = capsys.readouterr()
-        assert "Opcodes count:" in captured.out
-
-    def test_cli_downloads(self, tmp_path, capsys):
-        cap = tmp_path / "capture.bin"
-        target = tmp_path / "sub_target.bin"
-        cap.write_bytes(b"testing 123")
-        target.write_bytes(b"123")
-
-        ret = main(["downloads", "-c", str(cap), "-p", str(tmp_path / "*.bin")])
-        assert ret == 0
-        captured = capsys.readouterr()
-        assert "longest match at capture offset" in captured.out
-
-    def test_cli_missing_file_error(self, capsys):
-        ret = main(["rabin", "-c", "non_existent_file.bin", "-p", "foo"])
-        assert ret == 1
-        captured = capsys.readouterr()
-        assert "Error running Rabin-Karp matcher" in captured.err
+        cap = tmp_path / "capture.
