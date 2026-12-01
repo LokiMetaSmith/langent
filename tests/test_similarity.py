@@ -117,3 +117,36 @@ class TestCLI:
         captured = capsys.readouterr()
         assert "Found 1 match(es): [7]" in captured.out
 
+    def test_cli_predict_and_channel_with_ngram_and_prior(self, tmp_path, capsys):
+        prior = tmp_path / "prior.txt"
+        prior.write_bytes(
+            b'{"node":"strat-01","alt_m":24510.4,"temp_c":-54.2,"status":"NOMINAL"}\n' * 15
+        )
+        target = tmp_path / "telemetry.txt"
+        target.write_bytes(
+            b'{"node":"strat-01","alt_m":24890.1,"temp_c":-55.0,"status":"NOMINAL"}\n' * 10
+        )
+
+        ret_pred = main(
+            ["predict", "-t", str(target), "--model", "ngram", "--prior-file", str(prior)]
+        )
+        assert ret_pred == 0
+        out_pred = capsys.readouterr().out
+        assert "Round-trip Verified:   True" in out_pred
+
+        ret_chan = main(
+            [
+                "channel",
+                "-t",
+                str(target),
+                "--model",
+                "ngram",
+                "--prior-file",
+                str(prior),
+                "--coder",
+                "rans",
+            ]
+        )
+        assert ret_chan == 0
+        out_chan = capsys.readouterr().out
+        assert "reconstructed_successfully: True" in out_chan
