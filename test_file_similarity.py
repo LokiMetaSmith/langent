@@ -10,7 +10,8 @@ Provides:
 - XOR stream cipher, environmental noise divergence, and predictive residual modeling
 - Framed binary packet protocol and lossy wireless channel simulation
 - Content-Defined Chunking (CDC) dictionary & shared context cache matching
-- Performance benchmarking
+- Hutter total-cost amortization benchmarking
+- Network-port LLM predictive coding adapter
 """
 
 import argparse
@@ -27,6 +28,7 @@ from cdc import (
     encode_cdc_packets,
     evaluate_chunk_overlap,
 )
+from llm_predictor import DEFAULT_LLM_HOST, DEFAULT_LLM_PORT, LLMPredictiveModel
 from protocol import AdaptiveByteModel, PredictiveModel, simulate_packet_transfer
 from simulation import (
     EntropyStream,
@@ -229,8 +231,23 @@ def run_benchmark(size: int = 1_000_000, pattern_len: int = 16) -> int:
     )
     return 0
 
-def _create_model(model_name: str, prior_bytes: bytes = b"") -> PredictiveModel:
-    """Instantiate a deterministic predictive model, optionally pre-warmed from a shared corpus."""
+
+def _create_model(
+    model_name: str,
+    prior_bytes: bytes = b"",
+    llm_host: str = DEFAULT_LLM_HOST,
+    llm_port: int = DEFAULT_LLM_PORT,
+    llm_model: str = "local-model",
+    llm_endpoint: str = "/v1/completions",
+) -> PredictiveModel:
+    """Instantiate a deterministic predictive model (local n-gram/Markov or network LLM port)."""
+    if model_name == "llm":
+        return LLMPredictiveModel(
+            host=llm_host,
+            port=llm_port,
+            model_name=llm_model,
+            endpoint_path=llm_endpoint,
+        )
     if model_name == "adaptive":
         return AdaptiveByteModel()
     if model_name == "context":
@@ -246,6 +263,33 @@ def _create_model(model_name: str, prior_bytes: bytes = b"") -> PredictiveModel:
             else NGramContextModel()
         )
     raise ValueError(f"Unknown predictive model: {model_name}")
+
+
+def _add_llm_args(parser: argparse.ArgumentParser) -> None:
+    """Attach network-port LLM flags to subcommands that instantiate a PredictiveModel."""
+    parser.add_argument(
+        "--llm-host",
+        default=DEFAULT_LLM_HOST,
+        help=f"Hostname or IP of local/remote LLM server when --model llm (default: {DEFAULT_LLM_HOST})",
+    )
+    parser.add_argument(
+        "--llm-port",
+        type=int,
+        default=DEFAULT_LLM_PORT,
+        help=f"Network port of local/remote LLM server when --model llm (default: {DEFAULT_LLM_PORT})",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default="local-model",
+        help="Model identifier sent to OpenAI-compatible /v1/completions endpoint (default: local-model)",
+    )
+    parser.add_argument(
+        "--llm-endpoint",
+        choices=["/v1/completions", "/completion"],
+        default="/v1/completions",
+        help="LLM server endpoint path (default: /v1/completions)",
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line argument parser."""
@@ -276,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     file_parser.add_argument(
         "--target", "-t", required=True, help="Path to target file"
     )
-    
+
     # amortize subcommand (Hutter total-cost amortization benchmark)
     amortize_parser = subparsers.add_parser(
         "amortize",
@@ -303,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="rans",
         help="Entropy coder backend: 'arithmetic' or 'rans' (default: rans)",
     )
-    
+
     # rabin subcommand
     rabin_parser = subparsers.add_parser(
         "rabin", help="Search for a pattern or file in capture data using Rabin-Karp."
@@ -367,9 +411,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     predict_parser.add_argument(
         "--model",
-        choices=["ngram", "context", "adaptive"],
+        choices=["llm", "ngram", "context", "adaptive"],
         default="ngram",
-        help="Predictive model: 'ngram' (Order-4 sparse), 'context' (Order-1 Markov), or 'adaptive' (unigram Laplace) (default: ngram)",
+        help="Predictive model: 'llm' (network port), 'ngram' (Order-4 sparse), 'context' (Order-1 Markov), or 'adaptive' (unigram Laplace) (default: ngram)",
     )
     predict_parser.add_argument(
         "--prior-file",
@@ -407,6 +451,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument(
         "--seed", type=int, default=42, help="PRNG seed for channel/baseline comparison (default: 42)"
     )
+    _add_llm_args(predict_parser)
 
     # xor subcommand
     xor_parser = subparsers.add_parser(
@@ -494,16 +539,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     channel_parser.add_argument(
         "--model",
-        choices=["ngram", "context", "adaptive"],
+        choices=["llm", "ngram", "context", "adaptive"],
         default="adaptive",
-        help="Predictive model: 'ngram' (Order-4 sparse), 'context' (Order-1 Markov), or 'adaptive' (unigram Laplace) (default: adaptive)",
+        help="Predictive model: 'llm' (network port), 'ngram' (Order-4 sparse), 'context' (Order-1 Markov), or 'adaptive' (unigram Laplace) (default: adaptive)",
     )
     channel_parser.add_argument(
         "--prior-file",
         default=None,
         help="Optional shared reference corpus to pre-warm the model's base prior",
     )
-    
+    _add_llm_args(channel_parser)
+
     # cdc subcommand
     cdc_parser = subparsers.add_parser(
         "cdc",
@@ -597,7 +643,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"{be_raw:>8} {be_zlib:>8}"
             )
         return 0
-    
+
     if args.command == "rabin":
         if args.pattern is not None:
             pattern_bytes = args.pattern.encode("utf-8")
@@ -644,8 +690,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             with open(args.prior_file, "rb") as pf:
                 prior_bytes = pf.read()
 
-        enc_model = _create_model(args.model, prior_bytes)
-        dec_model = _create_model(args.model, prior_bytes)
+        enc_model = _create_model(
+            args.model,
+            prior_bytes,
+            llm_host=args.llm_host,
+            llm_port=args.llm_port,
+            llm_model=args.llm_model,
+            llm_endpoint=args.llm_endpoint,
+        )
+        dec_model = _create_model(
+            args.model,
+            prior_bytes,
+            llm_host=args.llm_host,
+            llm_port=args.llm_port,
+            llm_model=args.llm_model,
+            llm_endpoint=args.llm_endpoint,
+        )
         cache = None
         if args.cache_file:
             cache = SharedContextCache()
@@ -722,8 +782,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             with open(args.prior_file, "rb") as pf:
                 prior_bytes = pf.read()
 
-        enc_model = _create_model(args.model, prior_bytes)
-        dec_model = _create_model(args.model, prior_bytes)
+        enc_model = _create_model(
+            args.model,
+            prior_bytes,
+            llm_host=args.llm_host,
+            llm_port=args.llm_port,
+            llm_model=args.llm_model,
+            llm_endpoint=args.llm_endpoint,
+        )
+        dec_model = _create_model(
+            args.model,
+            prior_bytes,
+            llm_host=args.llm_host,
+            llm_port=args.llm_port,
+            llm_model=args.llm_model,
+            llm_endpoint=args.llm_endpoint,
+        )
         res = simulate_packet_transfer(
             payload,
             drop_rate=args.drop_rate,
