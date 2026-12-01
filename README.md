@@ -75,10 +75,10 @@ In low-power wide-area networks such as **LoRaWAN**, bottlenecks are governed by
 ### A. Eliminating Multi-Packet Fragmentation
 At slower spreading factors, a 256-byte frame cannot travel in a single LoRaWAN MAC payload (`FRMPayload` max after the 13-byte header):
 
-| US915 Data Rate | Spreading Factor | Max Payload | Raw (256 B) | `zlib` (~155 B) | `llm_subword` (~86 B) | `llm_subword` + Schema (~52 B) |
+| US915 Data Rate | Spreading Factor | Max Payload | Raw (256 B) | `zlib` (~155 B) | `llm_subword` (~86 B) | `llm_subword` + Schema (~36 B) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **DR0** | SF10 / 125 kHz | 11 B | 24 packets | 15 packets | 8 packets | 5 packets |
-| **DR1** | SF9 / 125 kHz | 53 B | 5 packets | 3 packets | **2 packets** | **1 packet** |
+| **DR0** | SF10 / 125 kHz | 11 B | 24 packets | 15 packets | 8 packets | 4 packets |
+| **DR1** | SF9 / 125 kHz | 53 B | 5 packets | 3 packets | 2 packets | **1 packet** |
 | **DR2** | SF8 / 125 kHz | 125 B | 3 packets | 2 packets | **1 packet** | **1 packet** |
 | **DR3** | SF7 / 125 kHz | 242 B | 2 packets | **1 packet** | **1 packet** | **1 packet** |
 
