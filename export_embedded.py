@@ -10,10 +10,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from protocol import (
-    RANS_BYTE_MASK,
-    RANS_LOWER,
-    RANS_SCALE_BITS,
-    RANS_TOTAL,
+    RANS_L,
+    RANS_PROB_BITS,
+    RANS_PROB_SCALE,
     quantize_cdf,
 )
 
