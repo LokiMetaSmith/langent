@@ -3,11 +3,11 @@ import zlib
 from llm_predictor import LLMTokenPredictiveModel
 from protocol import (
     CODER_RANS,
-    NGramContextModel,
     fragment_payload,
+    rans_encode_bytes,
     token_encode_bytes,
 )
-from simulation import benchmark_hutter_amortization
+from simulation import NGramContextModel, benchmark_hutter_amortization
 
 # 1. Build the same 256-byte structured telemetry corpus used in simulation.py
 prior_lines = [
