@@ -20,6 +20,7 @@ RANS_BYTE_MASK = 0xFF
 RANS_LOWER = RANS_L
 RANS_SCALE_BITS = RANS_PROB_BITS
 RANS_TOTAL = RANS_PROB_SCALE
+
 from simulation import NGramContextModel
 
 
