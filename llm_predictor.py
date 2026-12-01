@@ -51,6 +51,14 @@ def _fixed_exp_neg_millinats(delta_millinats: int) -> int:
     return max(1, _EXP2_FRAC_LUT[frac] >> whole_shifts)
 
 
+def _token_str_to_bytes(tok_str: str) -> bytes:
+    """Decode a latin-1 byte-mapped token string back into raw bytes (falling back to UTF-8)."""
+    try:
+        return tok_str.encode("latin-1")
+    except UnicodeEncodeError:
+        return tok_str.encode("utf-8")
+
+
 def quantize_logprobs_to_freqs(
     byte_logprobs: Dict[int, float],
     vocab_size: int = DEFAULT_VOCAB_SIZE,
@@ -104,7 +112,7 @@ def quantize_token_logprobs(
     """
     quantized_subwords: Dict[bytes, int] = {}
     for tok_str, lp in token_logprobs.items():
-        tok_bytes = tok_str.encode("utf-8")
+        tok_bytes = _token_str_to_bytes(tok_str)
         if not tok_bytes:
             continue
         lp_q = int(round(lp * 1024.0))
@@ -198,102 +206,6 @@ class NetworkLogitClient:
     def url(self) -> str:
         return f"http://{self.host}:{self.port}{self.endpoint_path}"
 
-    def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
-        """
-        Query the configured host:port for top-K next-token log-probabilities.
-        Returns a mapping of `{token_string: logprob}`.
-        """
-        if not prompt:
-            return {}
-
-        if self.endpoint_path == "/completion":
-            payload = {
-                "prompt": prompt,
-                "n_predict": 1,
-                "temperature": 0.0,
-                "n_probs": self.top_k,
-                "cache_prompt": True,
-            }
-        else:
-            payload = {
-                "model": self.model_name,
-                "prompt": prompt,
-                "max_tokens": 1,
-                "temperature": 0.0,
-                "logprobs": self.top_k,
-            }
-
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
-        req = urllib.request.Request(
-            self.url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_detail = exc.read().decode("utf-8", errors="replace").strip()
-            raise ConnectionError(
-                f"Failed to query LLM logit endpoint at {self.url}: {exc} ({err_detail})"
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise ConnectionError(
-                f"Failed to query LLM logit endpoint at {self.url}: {exc}"
-            ) from exc
-
-        return self._parse_response(body)
-        
-    @staticmethod
-    def _extract_entries(entries: list) -> Dict[str, float]:
-        out: Dict[str, float] = {}
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            raw_bytes = entry.get("bytes")
-            if isinstance(raw_bytes, list) and all(isinstance(b, int) and 0 <= b <= 255 for b in raw_bytes):
-                tok = bytes(raw_bytes).decode("latin-1")
-            else:
-                raw_tok = entry.get("token") if "token" in entry else entry.get("tok_str")
-                if raw_tok is None:
-                    continue
-                tok = str(raw_tok).encode("utf-8").decode("latin-1")
-
-            if "logprob" in entry:
-                out[tok] = float(entry["logprob"])
-            elif "prob" in entry and entry["prob"] > 0:
-                out[tok] = math.log(float(entry["prob"]))
-        return out
-
-    @classmethod
-    def _parse_response(cls, body: dict) -> Dict[str, float]:
-        # 1. OpenAI-compatible `/v1/completions` response
-        choices = body.get("choices")
-        if choices and isinstance(choices, list) and isinstance(choices[0], dict):
-            logprobs_obj = choices[0].get("logprobs") or {}
-            content_list = logprobs_obj.get("content")
-            if content_list and isinstance(content_list, list) and isinstance(content_list[0], dict):
-                parsed = cls._extract_entries(content_list[0].get("top_logprobs") or [])
-                if parsed:
-                    return parsed
-            top_list = logprobs_obj.get("top_logprobs")
-            if top_list and isinstance(top_list, list) and isinstance(top_list[0], dict):
-                return {
-                    str(tok).encode("utf-8").decode("latin-1"): float(lp)
-                    for tok, lp in top_list[0].items()
-                }
-
-        # 2. `llama.cpp` native `/completion` response (`completion_probabilities`)
-        comp_probs = body.get("completion_probabilities")
-        if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
-            entries = comp_probs[0].get("top_logprobs") or comp_probs[0].get("probs") or []
-            return cls._extract_entries(entries)
-
-        return {}
     def _resolve_model_name(self) -> str:
         """Auto-discover the first non-empty loaded model ID from /v1/models."""
         if self.model_name and self.model_name != "local-model":
@@ -327,7 +239,7 @@ class NetworkLogitClient:
     def fetch_top_token_logprobs(self, prompt: str) -> Dict[str, float]:
         """
         Query the configured host:port for top-K next-token log-probabilities.
-        Returns a mapping of `{token_string: logprob}`.
+        Returns a mapping of `{latin1_byte_mapped_token: logprob}`.
         """
         if not prompt:
             return {}
@@ -376,6 +288,57 @@ class NetworkLogitClient:
             ) from exc
 
         return self._parse_response(body)
+
+    @staticmethod
+    def _extract_entries(entries: list) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw_bytes = entry.get("bytes")
+            if (
+                isinstance(raw_bytes, list)
+                and all(isinstance(b, int) and 0 <= b <= 255 for b in raw_bytes)
+            ):
+                tok = bytes(raw_bytes).decode("latin-1")
+            else:
+                raw_tok = entry.get("token") if "token" in entry else entry.get("tok_str")
+                if raw_tok is None:
+                    continue
+                tok = str(raw_tok).encode("utf-8").decode("latin-1")
+
+            if "logprob" in entry:
+                out[tok] = float(entry["logprob"])
+            elif "prob" in entry and entry["prob"] > 0:
+                out[tok] = math.log(float(entry["prob"]))
+        return out
+
+    @classmethod
+    def _parse_response(cls, body: dict) -> Dict[str, float]:
+        # 1. OpenAI-compatible `/v1/completions` response
+        choices = body.get("choices")
+        if choices and isinstance(choices, list) and isinstance(choices[0], dict):
+            logprobs_obj = choices[0].get("logprobs") or {}
+            content_list = logprobs_obj.get("content")
+            if content_list and isinstance(content_list, list) and isinstance(content_list[0], dict):
+                parsed = cls._extract_entries(content_list[0].get("top_logprobs") or [])
+                if parsed:
+                    return parsed
+            top_list = logprobs_obj.get("top_logprobs")
+            if top_list and isinstance(top_list, list) and isinstance(top_list[0], dict):
+                return {
+                    str(tok).encode("utf-8").decode("latin-1"): float(lp)
+                    for tok, lp in top_list[0].items()
+                }
+
+        # 2. `llama.cpp` native `/completion` response (`completion_probabilities`)
+        comp_probs = body.get("completion_probabilities")
+        if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
+            entries = comp_probs[0].get("top_logprobs") or comp_probs[0].get("probs") or []
+            return cls._extract_entries(entries)
+
+        return {}
+
 
 class LLMPredictiveModel(BasePredictiveModel):
     """
@@ -439,7 +402,7 @@ class LLMPredictiveModel(BasePredictiveModel):
         tail_len = len(utf8_tail)
 
         for tok_str, lp in token_logprobs.items():
-            tok_bytes = tok_str.encode("utf-8")
+            tok_bytes = _token_str_to_bytes(tok_str)
             if len(tok_bytes) <= tail_len:
                 continue
             if tail_len > 0 and not tok_bytes.startswith(utf8_tail):
