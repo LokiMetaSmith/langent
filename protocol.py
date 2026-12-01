@@ -1,10 +1,11 @@
 """
-protocol.py - Predictive Arithmetic Framing Protocol and Lossy Channel Simulator for Langent.
+protocol.py - Predictive Framing Protocol and Lossy Channel Simulator for Langent.
 
-Implements finite-precision integer arithmetic coding and rANS driven by a shared
-deterministic predictive model, packet-isolated coder states and keyframe intervals
-to bound error propagation over lossy wireless links, Reed-Solomon FEC integration,
-CRC32 integrity verification, and channel simulation.
+Implements finite-precision integer arithmetic coding, integer-state rANS, and
+variable-length subword BPE token stream coding (`FLAG_TOKEN_STREAM`) driven by a
+shared deterministic predictive model, packet-isolated coder states and keyframe
+intervals to bound error propagation over lossy wireless links, Reed-Solomon FEC
+integration, CRC32 integrity verification, and channel simulation.
 """
 
 import bisect
@@ -23,7 +24,7 @@ PROTOCOL_VERSION = 2
 # Version:        1 byte  (uint8)
 # Flags:          1 byte  (uint8)
 # Sequence Num:   4 bytes (uint32)
-# Decoded Length: 4 bytes (uint32) -> exact symbol/byte count for entropy decoding termination
+# Decoded Length: 4 bytes (uint32) -> exact uncompressed byte count for decoding termination
 # Payload Length: 2 bytes (uint16) -> wire byte length of compressed payload
 # Header total  = 14 bytes
 # Followed by:
@@ -33,10 +34,10 @@ HEADER_STRUCT = struct.Struct(">2s B B I I H")
 CRC_STRUCT = struct.Struct(">I")
 
 FLAG_LAST_PACKET = 0x01
-FLAG_TOKEN_STREAM = 0x02
+FLAG_TOKEN_STREAM = 0x02  # Payload is encoded as variable-length subword/BPE tokens
 FLAG_ARITHMETIC_CODED = 0x04
 FLAG_STATE_RESET = 0x08  # Coder interval (and optionally model state) resets on this packet
-FLAG_RANS_CODED = 0x10  # Entropy-coded payload uses the rANS backend instead of the arithmetic coder
+FLAG_RANS_CODED = 0x10  # Entropy-coded payload uses the rANS backend instead of arithmetic coder
 
 # 32-bit integer arithmetic coding constants (Rissanen-Pasco renormalization)
 CODE_VALUE_BITS = 32
@@ -55,8 +56,8 @@ DEFAULT_MAX_PACKET_SIZE = 1400
 
 class PredictiveModel(Protocol):
     """
-    Interface for any shared deterministic predictor (e.g., quantized neural net,
-    n-gram model, or PRNG-seeded online learner).
+    Interface for any shared deterministic byte-level predictor (e.g., quantized
+    neural net, n-gram model, or PRNG-seeded online learner).
 
     CRITICAL INVARIANT: Given the same sequence of observed symbols, `get_cdf()`
     and `observe()` MUST produce bit-exact identical integer CDFs on both sender
@@ -83,6 +84,26 @@ class PredictiveModel(Protocol):
         ...
 
 
+class TokenPredictiveModel(Protocol):
+    """
+    Interface for variable-length subword/BPE predictive models (`FLAG_TOKEN_STREAM`).
+
+    At each step, `get_token_table()` returns `(tokens, cdf)` where `tokens` is a
+    deterministically ordered list of non-empty byte strings covering all 256
+    single-byte fallbacks plus top-K subwords, and `cdf` is a valid cumulative
+    distribution of length `len(tokens) + 1`.
+    """
+
+    def get_token_table(self) -> Tuple[Sequence[bytes], Sequence[int]]:
+        ...
+
+    def observe_bytes(self, token_bytes: bytes) -> None:
+        ...
+
+    def reset(self) -> None:
+        ...
+
+
 class BasePredictiveModel:
     """
     Shared base class for deterministic integer-CDF predictors.
@@ -105,7 +126,7 @@ class BasePredictiveModel:
 
     def _freqs_to_cdf(self, freqs: Sequence[int]) -> List[int]:
         """Convert a per-symbol frequency table into a cumulative distribution [0..total]."""
-        cdf = [0] * (self._vocab_size + 1)
+        cdf = [0] * (len(freqs) + 1)
         running = 0
         for i, f in enumerate(freqs):
             running += f
@@ -495,6 +516,182 @@ def entropy_encode_bytes(
     raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
 
 
+# ---------------------------------------------------------------------------
+# Variable-length subword / BPE token stream coding (`FLAG_TOKEN_STREAM`)
+# ---------------------------------------------------------------------------
+
+
+def _encode_dynamic_symbol(
+    encoder: Union[ArithmeticEncoder, RANSEncoder],
+    cdf: Sequence[int],
+    symbol: int,
+) -> None:
+    """Encode a single symbol index against an explicit dynamic CDF."""
+    if isinstance(encoder, RANSEncoder):
+        q_cdf = quantize_cdf(cdf)
+        start = q_cdf[symbol]
+        freq = q_cdf[symbol + 1] - start
+        if freq <= 0:
+            raise ValueError(f"Zero-probability token symbol {symbol}")
+        encoder._steps.append((start, freq))
+        return
+
+    total = cdf[-1]
+    if total > MAX_FREQ or total <= 0:
+        raise ValueError(f"Invalid CDF total {total}; must be in (0, {MAX_FREQ}]")
+    sym_low = cdf[symbol]
+    sym_high = cdf[symbol + 1]
+    if sym_high <= sym_low:
+        raise ValueError(f"Zero-probability token symbol {symbol}")
+
+    interval_range = encoder.high - encoder.low + 1
+    encoder.high = encoder.low + (interval_range * sym_high) // total - 1
+    encoder.low = encoder.low + (interval_range * sym_low) // total
+
+    while True:
+        if encoder.high < HALF:
+            encoder._bit_plus_follow(0)
+        elif encoder.low >= HALF:
+            encoder._bit_plus_follow(1)
+            encoder.low -= HALF
+            encoder.high -= HALF
+        elif encoder.low >= FIRST_QTR and encoder.high < THIRD_QTR:
+            encoder.bits_to_follow += 1
+            encoder.low -= FIRST_QTR
+            encoder.high -= FIRST_QTR
+        else:
+            break
+        encoder.low = (encoder.low << 1) & TOP_VALUE
+        encoder.high = ((encoder.high << 1) | 1) & TOP_VALUE
+
+
+def _decode_dynamic_symbol(
+    decoder: Union[ArithmeticDecoder, RANSDecoder],
+    cdf: Sequence[int],
+) -> int:
+    """Decode a single symbol index against an explicit dynamic CDF."""
+    if isinstance(decoder, RANSDecoder):
+        q_cdf = quantize_cdf(cdf)
+        slot = decoder.x & (RANS_PROB_SCALE - 1)
+        symbol = bisect.bisect_right(q_cdf, slot) - 1
+        start = q_cdf[symbol]
+        freq = q_cdf[symbol + 1] - start
+        decoder.x = freq * (decoder.x >> RANS_PROB_BITS) + slot - start
+        while decoder.x < RANS_L:
+            nxt = decoder.data[decoder._pos] if decoder._pos < len(decoder.data) else 0
+            decoder._pos += 1
+            decoder.x = (decoder.x << 8) | nxt
+        return symbol
+
+    total = cdf[-1]
+    interval_range = decoder.high - decoder.low + 1
+    scaled_value = ((decoder.value - decoder.low + 1) * total - 1) // interval_range
+
+    lo, hi = 0, len(cdf) - 2
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if cdf[mid] <= scaled_value:
+            lo = mid
+        else:
+            hi = mid - 1
+    symbol = lo
+
+    sym_low = cdf[symbol]
+    sym_high = cdf[symbol + 1]
+    decoder.high = decoder.low + (interval_range * sym_high) // total - 1
+    decoder.low = decoder.low + (interval_range * sym_low) // total
+
+    while True:
+        if decoder.high < HALF:
+            pass
+        elif decoder.low >= HALF:
+            decoder.value -= HALF
+            decoder.low -= HALF
+            decoder.high -= HALF
+        elif decoder.low >= FIRST_QTR and decoder.high < THIRD_QTR:
+            decoder.value -= FIRST_QTR
+            decoder.low -= FIRST_QTR
+            decoder.high -= FIRST_QTR
+        else:
+            break
+        decoder.low = (decoder.low << 1) & TOP_VALUE
+        decoder.high = ((decoder.high << 1) | 1) & TOP_VALUE
+        decoder.value = ((decoder.value << 1) | decoder._read_bit()) & TOP_VALUE
+
+    return symbol
+
+
+def token_encode_bytes(
+    data: bytes,
+    model: TokenPredictiveModel,
+    coder: str = CODER_ARITHMETIC,
+) -> bytes:
+    """
+    Compress `data` at the subword token level using greedy longest-prefix matching
+    against `model.get_token_table()` (1 predictor step per multi-byte token).
+    """
+    if coder not in CODERS:
+        raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
+    encoder: Union[ArithmeticEncoder, RANSEncoder] = (
+        RANSEncoder(model) if coder == CODER_RANS else ArithmeticEncoder(model)  # type: ignore[arg-type]
+    )
+    pos = 0
+    n = len(data)
+    while pos < n:
+        tokens, cdf = model.get_token_table()
+        best_idx = -1
+        best_len = 0
+        for idx, tok in enumerate(tokens):
+            tlen = len(tok)
+            if tlen > best_len and pos + tlen <= n and data.startswith(tok, pos):
+                best_idx = idx
+                best_len = tlen
+        if best_idx < 0 or best_len <= 0:
+            raise ValueError(f"Token table missing fallback for byte 0x{data[pos]:02x}")
+
+        _encode_dynamic_symbol(encoder, cdf, best_idx)
+        matched = tokens[best_idx]
+        model.observe_bytes(matched)
+        pos += best_len
+
+    return encoder.finish()
+
+
+def token_decode_bytes(
+    compressed_data: bytes,
+    decoded_length: int,
+    model: TokenPredictiveModel,
+    coder: str = CODER_ARITHMETIC,
+) -> bytes:
+    """
+    Decompress `decoded_length` raw bytes from a subword token-coded stream.
+    """
+    if decoded_length == 0:
+        return b""
+    if coder not in CODERS:
+        raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
+    decoder: Union[ArithmeticDecoder, RANSDecoder] = (
+        RANSDecoder(model, compressed_data)  # type: ignore[arg-type]
+        if coder == CODER_RANS
+        else ArithmeticDecoder(model, compressed_data)  # type: ignore[arg-type]
+    )
+    out = bytearray()
+    while len(out) < decoded_length:
+        tokens, cdf = model.get_token_table()
+        sym = _decode_dynamic_symbol(decoder, cdf)
+        tok = tokens[sym]
+        if not tok:
+            raise ValueError("Decoded empty token in token stream")
+        out.extend(tok)
+        model.observe_bytes(tok)
+
+    if len(out) != decoded_length:
+        raise ValueError(
+            f"Token stream length mismatch: expected {decoded_length}, decoded {len(out)}"
+        )
+    return bytes(out)
+
+
 class Packet:
     """
     Structured packet frame with CRC32 integrity checking and independent coder state support.
@@ -514,6 +711,7 @@ class Packet:
         """
         `is_arithmetic_coded` marks the payload as entropy-coded by a shared predictor.
         `is_rans` additionally selects the rANS backend for that entropy-coded payload.
+        `is_token_stream` marks variable-length subword BPE token coding.
         """
         self.seq_num = seq_num
         self.payload = payload
@@ -610,7 +808,7 @@ def fragment_payload(
     max_payload_per_packet: int = DEFAULT_MAX_PACKET_SIZE,
     is_token_stream: bool = False,
     use_arithmetic_coding: bool = True,
-    model: Optional[PredictiveModel] = None,
+    model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
     reset_model_per_packet: bool = True,
     coder: str = CODER_ARITHMETIC,
     keyframe_interval: int = 0,
@@ -620,7 +818,8 @@ def fragment_payload(
     Fragments a payload into framed Packet objects.
 
     When `use_arithmetic_coding=True`, each chunk is entropy-coded with the selected
-    `coder` backend ("arithmetic" or "rans").
+    `coder` backend ("arithmetic" or "rans"), either byte-by-byte or as variable-length
+    subword tokens (`is_token_stream=True`).
 
     - `reset_model_per_packet=True` (default): every packet is a self-contained
       keyframe (`state_reset=True`) so drops never desynchronize later packets.
@@ -646,7 +845,9 @@ def fragment_payload(
             )
         ]
 
-    active_model = model if model is not None else AdaptiveByteModel()
+    active_model: Union[PredictiveModel, TokenPredictiveModel] = (
+        model if model is not None else AdaptiveByteModel()
+    )
     packets: List[Packet] = []
     total_len = len(payload)
     seq = start_seq
@@ -665,7 +866,10 @@ def fragment_payload(
         if use_arithmetic_coding:
             if is_keyframe:
                 active_model.reset()
-            wire_payload = entropy_encode_bytes(raw_chunk, model=active_model, coder=coder)
+            if is_token_stream:
+                wire_payload = token_encode_bytes(raw_chunk, model=active_model, coder=coder)  # type: ignore[arg-type]
+            else:
+                wire_payload = entropy_encode_bytes(raw_chunk, model=active_model, coder=coder)  # type: ignore[arg-type]
         else:
             wire_payload = raw_chunk
 
@@ -688,27 +892,36 @@ def fragment_payload(
 
 def decode_packet_payload(
     pkt: Packet,
-    model: Optional[PredictiveModel] = None,
+    model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
 ) -> bytes:
     """Decode a single Packet's payload (decompressing if entropy-coded)."""
     if not pkt.is_arithmetic_coded:
         return pkt.payload
 
-    active_model = model if model is not None else AdaptiveByteModel()
+    active_model: Union[PredictiveModel, TokenPredictiveModel] = (
+        model if model is not None else AdaptiveByteModel()
+    )
     if pkt.state_reset:
         active_model.reset()
+    if pkt.is_token_stream:
+        return token_decode_bytes(
+            pkt.payload,
+            decoded_length=pkt.decoded_length,
+            model=active_model,  # type: ignore[arg-type]
+            coder=CODER_RANS if pkt.is_rans else CODER_ARITHMETIC,
+        )
     if pkt.is_rans:
         return rans_decode_bytes(
-            pkt.payload, decoded_length=pkt.decoded_length, model=active_model
+            pkt.payload, decoded_length=pkt.decoded_length, model=active_model  # type: ignore[arg-type]
         )
     return arithmetic_decode_bytes(
-        pkt.payload, decoded_length=pkt.decoded_length, model=active_model
+        pkt.payload, decoded_length=pkt.decoded_length, model=active_model  # type: ignore[arg-type]
     )
 
 
 def reassemble_packets(
     packets: List[Packet],
-    model: Optional[PredictiveModel] = None,
+    model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
 ) -> bytes:
     """
     Reassembles and decodes ordered packets into original payload bytes.
@@ -723,7 +936,9 @@ def reassemble_packets(
         if pkt.seq_num != i:
             raise ValueError(f"Missing packet sequence: expected #{i}, found #{pkt.seq_num}")
 
-    active_model = model if model is not None else AdaptiveByteModel()
+    active_model: Union[PredictiveModel, TokenPredictiveModel] = (
+        model if model is not None else AdaptiveByteModel()
+    )
     decoded_chunks = [decode_packet_payload(pkt, model=active_model) for pkt in sorted_pkts]
     return b"".join(decoded_chunks)
 
@@ -782,13 +997,14 @@ def simulate_packet_transfer(
     corruption_rate: float = 0.0,
     max_packet_size: int = DEFAULT_MAX_PACKET_SIZE,
     use_arithmetic_coding: bool = True,
-    encoder_model: Optional[PredictiveModel] = None,
-    decoder_model: Optional[PredictiveModel] = None,
+    encoder_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+    decoder_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
     seed: Optional[int] = None,
     coder: str = CODER_ARITHMETIC,
     reset_model_per_packet: bool = True,
     keyframe_interval: int = 0,
     fec_nsym: int = 0,
+    is_token_stream: bool = False,
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Simulates encoding, framing, optional Reed-Solomon FEC parity protection,
@@ -797,6 +1013,7 @@ def simulate_packet_transfer(
     packets = fragment_payload(
         payload,
         max_payload_per_packet=max_packet_size,
+        is_token_stream=is_token_stream,
         use_arithmetic_coding=use_arithmetic_coding,
         model=encoder_model,
         reset_model_per_packet=reset_model_per_packet,
@@ -839,7 +1056,9 @@ def simulate_packet_transfer(
             crc_errors += 1
 
     # Single synchronized pass tracking keyframe boundaries and sequence continuity
-    dec_model = decoder_model if decoder_model is not None else AdaptiveByteModel()
+    dec_model: Union[PredictiveModel, TokenPredictiveModel] = (
+        decoder_model if decoder_model is not None else AdaptiveByteModel()
+    )
     sorted_valid = sorted(valid_packets, key=lambda p: p.seq_num)
 
     recovered_chunks: List[bytes] = []
