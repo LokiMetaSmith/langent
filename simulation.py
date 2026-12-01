@@ -749,7 +749,7 @@ def benchmark_hutter_amortization(
         Sequence[Tuple[str, Union[PredictiveModel, TokenPredictiveModel], Optional[int]]]
     ] = None,
     compact_lorawan: bool = False,
-    compress_before_fragment: bool = True,
+    compress_before_fragment: bool = False,
 ) -> Dict[str, object]:
     """
     Evaluate total amortized system cost (model_footprint_bytes + cumulative_wire_bytes)
@@ -805,7 +805,8 @@ def benchmark_hutter_amortization(
     for msg in messages:
         running_raw += len(msg)
         cum_raw.append(running_raw)
-
+       
+    use_stream_frag = compress_before_fragment or compact_lorawan
     results: Dict[str, Dict[str, object]] = {}
 
     for name, model, footprint in strategies:
@@ -912,7 +913,7 @@ def benchmark_short_telemetry_frames(
     ] = None,
     max_packet_size: int = DEFAULT_MAX_PACKET_SIZE,
     compact_lorawan: bool = False,
-    compress_before_fragment: bool = True,
+    compress_before_fragment: bool = False,
 ) -> Dict[str, object]:
     """
     Generate realistic ~256-byte structured JSON telemetry frames and benchmark
