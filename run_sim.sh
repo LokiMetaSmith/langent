@@ -46,3 +46,7 @@ python3 test_file_similarity.py channel -t README.md --coder rans --corruption-r
 echo ""
 echo "--- [G] Pre-Warmed Base Prior + rANS + Reed-Solomon FEC ---"
 python3 test_file_similarity.py channel -t README.md --model ngram --prior-file simulation.py --coder rans --corruption-rate 0.5 --fec-nsym 8 --seed 42
+
+echo ""
+echo "--- [H] Hutter Total-Cost Amortization Benchmark (100 Transmissions) ---"
+python3 test_file_similarity.py amortize -t README.md --prior-file simulation.py --repeats 100 --coder rans
