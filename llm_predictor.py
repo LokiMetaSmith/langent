@@ -252,19 +252,32 @@ class NetworkLogitClient:
     def _parse_response(body: dict) -> Dict[str, float]:
         # 1. OpenAI-compatible `/v1/completions` response
         choices = body.get("choices")
-        if choices and isinstance(choices, list):
+        if choices and isinstance(choices, list) and isinstance(choices[0], dict):
             logprobs_obj = choices[0].get("logprobs") or {}
+
+            # 1a. Newer llama.cpp schema: logprobs.content[0].top_logprobs -> [{"token": ..., "logprob": ...}]
+            content_list = logprobs_obj.get("content")
+            if content_list and isinstance(content_list, list) and isinstance(content_list[0], dict):
+                entries = content_list[0].get("top_logprobs") or []
+                out: Dict[str, float] = {}
+                for entry in entries:
+                    if isinstance(entry, dict) and "token" in entry and "logprob" in entry:
+                        out[str(entry["token"])] = float(entry["logprob"])
+                if out:
+                    return out
+
+            # 1b. Classic OpenAI completions schema: logprobs.top_logprobs[0] -> {token: logprob}
             top_list = logprobs_obj.get("top_logprobs")
             if top_list and isinstance(top_list, list) and isinstance(top_list[0], dict):
                 return {str(tok): float(lp) for tok, lp in top_list[0].items()}
 
         # 2. `llama.cpp` native `/completion` response (`completion_probabilities`)
         comp_probs = body.get("completion_probabilities")
-        if comp_probs and isinstance(comp_probs, list):
-            probs_list = comp_probs[0].get("probs") or []
-            out: Dict[str, float] = {}
-            for entry in probs_list:
-                tok = entry.get("tok_str") or entry.get("token")
+        if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
+            entries = comp_probs[0].get("top_logprobs") or comp_probs[0].get("probs") or []
+            out = {}
+            for entry in entries:
+                tok = entry.get("token") if "token" in entry else entry.get("tok_str")
                 if tok is not None:
                     if "logprob" in entry:
                         out[str(tok)] = float(entry["logprob"])
