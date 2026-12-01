@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_DIR"
+export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+
+echo "============================================================"
+echo "1. Running Langent Test Suite (pytest)"
+echo "============================================================"
+pytest -v
+
+echo ""
+echo "============================================================"
+echo "2. Running Built-in Strategy Comparison (Structured vs Noise)"
+echo "============================================================"
+python3 simulation.py
+
+echo ""
+echo "============================================================"
+echo "3. Running CLI End-to-End Simulations on README.md"
+echo "============================================================"
+echo "--- [A] Predictive Arithmetic Coding vs. Legacy Entropy Pointers ---"
+python3 test_file_similarity.py predict -t README.md --model context --compare-legacy
+
+echo ""
+echo "--- [B] Predictive Residual Entropy Collapse (R = M ^ M_hat) ---"
+python3 test_file_similarity.py xor -t README.md --predictive
+
+echo ""
+echo "--- [C] Content-Defined Chunking + Shared Context Cache ---"
+python3 test_file_similarity.py cdc -t README.md -c README.md
+
+echo ""
+echo "--- [D] Lossy Wireless Channel Simulation (15% Packet Drop) ---"
+python3 test_file_similarity.py channel -t README.md --drop-rate 0.15 --seed 42
