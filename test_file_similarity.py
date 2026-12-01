@@ -27,9 +27,10 @@ from cdc import (
     encode_cdc_packets,
     evaluate_chunk_overlap,
 )
-from protocol import AdaptiveByteModel, simulate_packet_transfer
+from protocol import AdaptiveByteModel, PredictiveModel, simulate_packet_transfer
 from simulation import (
     EntropyStream,
+    NGramContextModel,
     OnlineContextModel,
     compare_transmission_strategies,
     decode_transmission,
@@ -227,6 +228,23 @@ def run_benchmark(size: int = 1_000_000, pattern_len: int = 16) -> int:
     )
     return 0
 
+def _create_model(model_name: str, prior_bytes: bytes = b"") -> PredictiveModel:
+    """Instantiate a deterministic predictive model, optionally pre-warmed from a shared corpus."""
+    if model_name == "adaptive":
+        return AdaptiveByteModel()
+    if model_name == "context":
+        return (
+            OnlineContextModel.from_corpus(prior_bytes)
+            if prior_bytes
+            else OnlineContextModel()
+        )
+    if model_name == "ngram":
+        return (
+            NGramContextModel.from_corpus(prior_bytes)
+            if prior_bytes
+            else NGramContextModel()
+        )
+    raise ValueError(f"Unknown predictive model: {model_name}")
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line argument parser."""
@@ -321,9 +339,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     predict_parser.add_argument(
         "--model",
-        choices=["context", "adaptive"],
-        default="context",
-        help="Predictive model: 'context' (Order-1 Markov) or 'adaptive' (unigram Laplace) (default: context)",
+        choices=["ngram", "context", "adaptive"],
+        default="ngram",
+        help="Predictive model: 'ngram' (Order-4 sparse), 'context' (Order-1 Markov), or 'adaptive' (unigram Laplace) (default: ngram)",
+    )
+    predict_parser.add_argument(
+        "--prior-file",
+        default=None,
+        help="Optional shared reference corpus to pre-warm the model's base prior (zero wire overhead)",
     )
     predict_parser.add_argument(
         "--cache-file",
@@ -441,7 +464,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Packets between model state resets (0 resets every packet; >0 enables carryover) (default: 0)",
     )
-
+    channel_parser.add_argument(
+        "--model",
+        choices=["ngram", "context", "adaptive"],
+        default="adaptive",
+        help="Predictive model: 'ngram' (Order-4 sparse), 'context' (Order-1 Markov), or 'adaptive' (unigram Laplace) (default: adaptive)",
+    )
+    channel_parser.add_argument(
+        "--prior-file",
+        default=None,
+        help="Optional shared reference corpus to pre-warm the model's base prior",
+    )
+    
     # cdc subcommand
     cdc_parser = subparsers.add_parser(
         "cdc",
@@ -542,8 +576,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "predict":
         with open(args.target, "rb") as tf:
             payload = tf.read()
-        enc_model = OnlineContextModel() if args.model == "context" else AdaptiveByteModel()
-        dec_model = OnlineContextModel() if args.model == "context" else AdaptiveByteModel()
+        prior_bytes = b""
+        if args.prior_file:
+            with open(args.prior_file, "rb") as pf:
+                prior_bytes = pf.read()
+
+        enc_model = _create_model(args.model, prior_bytes)
+        dec_model = _create_model(args.model, prior_bytes)
         cache = None
         if args.cache_file:
             cache = SharedContextCache()
@@ -561,6 +600,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed=args.seed,
         )
         print("=== Predictive Arithmetic Coding Simulation Report ===")
+        print(f"Model / Prior Bytes:   {args.model} / {len(prior_bytes)}")
         print(f"Round-trip Verified:   {metrics['verified']}")
         print(f"Raw Size:              {metrics['raw_size']} bytes")
         print(f"Compressed Payload:    {metrics['compressed_payload_bytes']} bytes")
@@ -570,7 +610,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Wire Ratio:            {metrics['wire_compression_ratio']}")
         print(f"Packets / Cache Hits:  {metrics['total_packets']} / {metrics['cache_hits']}")
         if args.compare_legacy:
-            comp = compare_transmission_strategies(payload, entropy_seed=args.seed)
+            comp = compare_transmission_strategies(
+                payload, entropy_seed=args.seed, prior_corpus=prior_bytes or None
+            )
             print(f"Legacy Wire Size:      {comp['legacy_entropy_pointers']['wire_size']} bytes")
         return 0
 
@@ -612,12 +654,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "channel":
         with open(args.target, "rb") as tf:
             payload = tf.read()
+        prior_bytes = b""
+        if args.prior_file:
+            with open(args.prior_file, "rb") as pf:
+                prior_bytes = pf.read()
+
+        enc_model = _create_model(args.model, prior_bytes)
+        dec_model = _create_model(args.model, prior_bytes)
         res = simulate_packet_transfer(
             payload,
             drop_rate=args.drop_rate,
             corruption_rate=args.corruption_rate,
             max_packet_size=args.max_packet_size,
             use_arithmetic_coding=not args.no_arithmetic,
+            encoder_model=enc_model,
+            decoder_model=dec_model,
             seed=args.seed,
             coder=args.coder,
             reset_model_per_packet=(args.keyframe_interval == 0),
