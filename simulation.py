@@ -1,16 +1,36 @@
 """
-simulation.py - Entropy-based Transmission Simulation for Langent.
+simulation.py - Transmission Strategy Benchmark & Simulation Suite for Langent.
 
-Simulates Alice and Bob sharing a common entropy pool (via PRNG seed or raw file)
-and attempting to compress/encode data transmissions as offset/length pointers into
-the shared entropy, measuring empirical transmission overhead and feasibility.
+Provides side-by-side empirical evaluation of:
+  1. Legacy Entropy-Pointer Encoding: Alice and Bob share a uniform PRNG/noise pool
+     and attempt offset/length dictionary matching (demonstrating negative compression).
+  2. Predictive Arithmetic Coding (CDC + 32-bit Integer Arithmetic Coder): Alice and
+     Bob share a deterministic predictive model (with optional on-the-fly online
+     adaptation) and transmit only residual surprise bits over a framed wireless link.
 """
 
 import os
 import random
 import struct
 import time
-from typing import BinaryIO, Dict, Generator, List, Optional, Tuple, Union
+from typing import BinaryIO, Dict, List, Optional, Tuple, Union
+
+from cdc import SharedContextCache, encode_cdc_packets
+from protocol import (
+    AdaptiveByteModel,
+    LossyWirelessChannel,
+    MAX_FREQ,
+    Packet,
+    PredictiveModel,
+    decode_packet_payload,
+    fragment_payload,
+    reassemble_packets,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Legacy Uniform-Entropy Pointer Baseline (Preserved for Empirical Contrast)
+# ---------------------------------------------------------------------------
 
 
 def generate_prng_entropy(seed: int, size: int) -> bytes:
@@ -54,7 +74,7 @@ class EntropyStream:
 
 class Token:
     """
-    Transmission token sent across the wire.
+    Transmission token sent across the wire in the legacy pointer scheme.
     Can either be an entropy reference (offset, length) or a literal byte sequence.
     """
 
@@ -77,22 +97,20 @@ class Token:
         """
         Calculates the wire size in bytes.
         Pointer format:
-          1 byte tag (0) + 4 bytes offset (unsigned 32-bit int) + 2 bytes length (unsigned 16-bit int) = 7 bytes.
+          1 byte tag (0) + 4 bytes offset (uint32) + 2 bytes length (uint16) = 7 bytes.
         Literal format:
-          1 byte tag (1) + 2 bytes length (unsigned 16-bit int) + N literal payload bytes = 3 + N bytes.
+          1 byte tag (1) + 2 bytes length (uint16) + N literal payload bytes = 3 + N bytes.
         """
         if self.tag == self.TAG_POINTER:
             return 7
-        else:
-            return 3 + len(self.literal_bytes)
+        return 3 + len(self.literal_bytes)
 
     def pack(self) -> bytes:
         """Serialize token into binary format for transmission."""
         if self.tag == self.TAG_POINTER:
             return struct.pack(">B I H", self.TAG_POINTER, self.offset, self.length)
-        else:
-            lit_len = len(self.literal_bytes)
-            return struct.pack(f">B H {lit_len}s", self.TAG_LITERAL, lit_len, self.literal_bytes)
+        lit_len = len(self.literal_bytes)
+        return struct.pack(f">B H {lit_len}s", self.TAG_LITERAL, lit_len, self.literal_bytes)
 
     @classmethod
     def unpack_from(cls, stream: BinaryIO) -> Optional["Token"]:
@@ -116,8 +134,7 @@ class Token:
             if len(lit_data) < lit_len:
                 raise ValueError("Corrupt literal token body in stream")
             return cls(cls.TAG_LITERAL, literal_bytes=lit_data)
-        else:
-            raise ValueError(f"Unknown token tag: {tag}")
+        raise ValueError(f"Unknown token tag: {tag}")
 
     def __repr__(self) -> str:
         if self.tag == self.TAG_POINTER:
@@ -161,10 +178,9 @@ def encode_transmission(
     data_len = len(data)
     pending_literals = bytearray()
 
-    def flush_literals():
+    def flush_literals() -> None:
         nonlocal pending_literals
         if pending_literals:
-            # Emit literals in chunks if exceeding uint16 max length
             max_lit_len = 65535
             for start in range(0, len(pending_literals), max_lit_len):
                 chunk = bytes(pending_literals[start : start + max_lit_len])
@@ -175,16 +191,17 @@ def encode_transmission(
         best_offset = -1
         best_len = 0
 
-        # Try to find a match of at least min_match_len
         if entropy_index and (i + index_prefix_len <= data_len):
             prefix = data[i : i + index_prefix_len]
             candidate_offsets = entropy_index.get(prefix, [])
 
             for off in candidate_offsets:
-                # Find extent of match
                 max_possible = min(data_len - i, entropy.size - off, max_match_len)
                 match_len = 0
-                while match_len < max_possible and data[i + match_len] == entropy.data[off + match_len]:
+                while (
+                    match_len < max_possible
+                    and data[i + match_len] == entropy.data[off + match_len]
+                ):
                     match_len += 1
 
                 if match_len > best_len:
@@ -193,7 +210,6 @@ def encode_transmission(
                     if best_len >= max_match_len:
                         break
 
-        # Check if match meets minimum length threshold
         if best_len >= min_match_len:
             flush_literals()
             tokens.append(Token(Token.TAG_POINTER, offset=best_offset, length=best_len))
@@ -227,7 +243,7 @@ def run_simulation(
     min_match_len: int = 8,
 ) -> Dict[str, Union[int, float, bool]]:
     """
-    Executes a complete transmission simulation between Alice and Bob,
+    Executes the legacy uniform-entropy pointer simulation between Alice and Bob,
     returning performance and compression metrics.
     """
     start_time = time.perf_counter()
@@ -238,7 +254,7 @@ def run_simulation(
     reconstructed = decode_transmission(tokens, entropy)
     decode_time = time.perf_counter() - decode_start
 
-    is_verified = (reconstructed == payload)
+    is_verified = reconstructed == payload
     raw_size = len(payload)
     wire_size = sum(token.wire_size() for token in tokens)
 
@@ -263,3 +279,215 @@ def run_simulation(
         "encode_time_sec": round(encode_time, 4),
         "decode_time_sec": round(decode_time, 4),
     }
+
+
+# ---------------------------------------------------------------------------
+# 2. Predictive Arithmetic Coding & Online Adaptation Simulation
+# ---------------------------------------------------------------------------
+
+
+class OnlineContextModel:
+    """
+    Deterministic Order-1 Markov byte predictor with Laplace smoothing and
+    online adaptation (zero pre-shared weights required).
+
+    Demonstrates the video's on-the-fly adaptation principle: both sender and
+    receiver start from an identical uniform prior and update transition counts
+    deterministically after every symbol.
+    """
+
+    def __init__(self, vocab_size: int = 256, step_weight: int = 16, max_row_total: int = 1 << 14):
+        self._vocab_size = vocab_size
+        self._step_weight = step_weight
+        self._max_row_total = min(max_row_total, MAX_FREQ)
+        self._prev_symbol: int = 0
+        # 256 x 256 transition table initialized to uniform Laplace prior of 1
+        self._table: List[List[int]] = [[1] * vocab_size for _ in range(vocab_size)]
+        self._row_totals: List[int] = [vocab_size] * vocab_size
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
+
+    def model_footprint_bytes(self) -> int:
+        """
+        Estimated serialized parameter footprint (256x256 uint16 table = 131,072 bytes;
+        0 bytes if initialized deterministically online from a shared seed/prior).
+        """
+        return self._vocab_size * self._vocab_size * 2
+
+    def get_cdf(self) -> List[int]:
+        row = self._table[self._prev_symbol]
+        cdf = [0] * (self._vocab_size + 1)
+        running = 0
+        for i, freq in enumerate(row):
+            running += freq
+            cdf[i + 1] = running
+        return cdf
+
+    def observe(self, symbol: int) -> None:
+        ctx = self._prev_symbol
+        self._table[ctx][symbol] += self._step_weight
+        self._row_totals[ctx] += self._step_weight
+
+        if self._row_totals[ctx] >= self._max_row_total:
+            new_total = 0
+            row = self._table[ctx]
+            for i in range(self._vocab_size):
+                row[i] = max(1, row[i] >> 1)
+                new_total += row[i]
+            self._row_totals[ctx] = new_total
+
+        self._prev_symbol = symbol
+
+    def reset(self) -> None:
+        self._prev_symbol = 0
+        for ctx in range(self._vocab_size):
+            self._table[ctx] = [1] * self._vocab_size
+            self._row_totals[ctx] = self._vocab_size
+
+
+def run_predictive_simulation(
+    payload: bytes,
+    use_cdc: bool = True,
+    encoder_model: Optional[PredictiveModel] = None,
+    decoder_model: Optional[PredictiveModel] = None,
+    context_cache: Optional[SharedContextCache] = None,
+    drop_rate: float = 0.0,
+    corruption_rate: float = 0.0,
+    seed: Optional[int] = None,
+) -> Dict[str, Union[int, float, bool]]:
+    """
+    Executes an end-to-end predictive arithmetic coding transmission between Alice and Bob.
+
+    Measures:
+      - `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
+      - `compression_ratio`: Compressed payload bytes / raw bytes.
+      - `wire_compression_ratio`: Total framed wire bytes (with headers + CRC32) / raw bytes.
+      - `encode_time_sec` & `decode_time_sec`: Compute time traded for bandwidth savings.
+      - `verified`: Exact lossless round-trip verification.
+    """
+    enc_model = encoder_model if encoder_model is not None else OnlineContextModel()
+    dec_model = decoder_model if decoder_model is not None else OnlineContextModel()
+
+    # 1. Encode & Frame
+    enc_start = time.perf_counter()
+    if use_cdc:
+        packets, cdc_stats = encode_cdc_packets(
+            payload,
+            model=enc_model,
+            context_cache=context_cache,
+        )
+    else:
+        packets = fragment_payload(
+            payload,
+            max_payload_per_packet=1024,
+            use_arithmetic_coding=True,
+            model=enc_model,
+            reset_model_per_packet=True,
+        )
+        cdc_stats = {"total_chunks": len(packets), "cache_hits": 0, "encoded_chunks": len(packets)}
+
+    wire_frames = [pkt.serialize() for pkt in packets]
+    encode_time = time.perf_counter() - enc_start
+
+    # 2. Transmit over lossy wireless channel
+    channel = LossyWirelessChannel(
+        drop_rate=drop_rate, corruption_rate=corruption_rate, seed=seed
+    )
+    delivered_frames, channel_stats = channel.transmit(wire_frames)
+
+    # 3. Validate CRC32 & Decode
+    dec_start = time.perf_counter()
+    valid_packets: List[Packet] = []
+    crc_errors = 0
+    for frame in delivered_frames:
+        try:
+            valid_packets.append(Packet.deserialize(frame))
+        except ValueError:
+            crc_errors += 1
+
+    reconstructed = b""
+    verified = False
+    try:
+        decoded_parts: List[bytes] = []
+        sorted_pkts = sorted(valid_packets, key=lambda p: p.seq_num)
+        for i, pkt in enumerate(sorted_pkts):
+            if pkt.seq_num != i:
+                raise ValueError(f"Missing packet #{i}")
+            if not pkt.is_arithmetic_coded and context_cache is not None:
+                cached = context_cache.get(pkt.payload.hex())
+                if cached is None:
+                    raise ValueError("Missing digest in SharedContextCache")
+                decoded_parts.append(cached)
+            else:
+                decoded_parts.append(decode_packet_payload(pkt, model=dec_model))
+
+        reconstructed = b"".join(decoded_parts)
+        verified = len(valid_packets) == len(packets) and reconstructed == payload
+    except ValueError:
+        verified = False
+    decode_time = time.perf_counter() - dec_start
+
+    raw_size = len(payload)
+    compressed_payload_bytes = sum(len(p.payload) for p in packets)
+    total_wire_bytes = sum(len(f) for f in wire_frames)
+
+    compression_ratio = (compressed_payload_bytes / raw_size) if raw_size > 0 else 1.0
+    wire_compression_ratio = (total_wire_bytes / raw_size) if raw_size > 0 else 1.0
+    bits_per_input_byte = (compressed_payload_bytes * 8.0 / raw_size) if raw_size > 0 else 0.0
+
+    return {
+        "verified": verified,
+        "raw_size": raw_size,
+        "compressed_payload_bytes": compressed_payload_bytes,
+        "total_wire_bytes": total_wire_bytes,
+        "compression_ratio": round(compression_ratio, 4),
+        "wire_compression_ratio": round(wire_compression_ratio, 4),
+        "bits_per_input_byte": round(bits_per_input_byte, 4),
+        "total_packets": len(packets),
+        "cache_hits": cdc_stats["cache_hits"],
+        "packets_dropped": channel_stats["dropped"],
+        "crc_errors": crc_errors,
+        "encode_time_sec": round(encode_time, 4),
+        "decode_time_sec": round(decode_time, 4),
+    }
+
+
+def compare_transmission_strategies(
+    payload: bytes,
+    entropy_seed: int = 42,
+    entropy_pool_size: int = 65536,
+) -> Dict[str, Dict[str, Union[int, float, bool]]]:
+    """
+    Runs both the legacy uniform-entropy pointer scheme and the predictive arithmetic
+    coding scheme on `payload` to quantify the time-for-bandwidth tradeoff.
+    """
+    entropy_stream = EntropyStream.from_seed(entropy_seed, entropy_pool_size)
+    legacy_metrics = run_simulation(payload, entropy_stream)
+    predictive_metrics = run_predictive_simulation(payload, use_cdc=True)
+
+    return {
+        "legacy_entropy_pointers": legacy_metrics,
+        "predictive_arithmetic_cdc": predictive_metrics,
+    }
+
+
+if __name__ == "__main__":
+    # Quick empirical demonstration contrasting structured text vs. uniform random noise
+    structured_sample = (
+        b"We the People of the United States, in Order to form a more perfect Union, "
+        b"establish Justice, insure domestic Tranquility, provide for the common defence, "
+        b"promote the general Welfare, and secure the Blessings of Liberty to ourselves "
+        b"and our Posterity, do ordain and establish this Constitution for the United States "
+        b"of America. " * 12
+    )
+    random_sample = os.urandom(len(structured_sample))
+
+    print("=== 1. Structured Text Payload ===")
+    for name, res in compare_transmission_strategies(structured_sample).items():
+        print(f"  {name}: {res}")
+
+    print("\n=== 2. Uniform Random Noise Payload (Shannon Limit Test) ===")
+    for name, res in compare_transmission_strategies(random_sample).items():
+        print(f"  {name}: {res}")
