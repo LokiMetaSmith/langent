@@ -1,15 +1,31 @@
 """
-xor_stream.py - XOR Stream Cipher and Environmental Entropy Divergence Simulator.
+xor_stream.py - XOR Stream Cipher, Environmental Divergence, and Predictive Residual Simulator.
 
-Implements the second hypothesis from README.md:
-Mapping data over a shared entropy stream using XOR (equivalent to a One-Time Pad),
-and simulating environmental receiver noise / divergence to empirically test whether
-two receivers can successfully decrypt transmissions without an error-free key channel.
+Evaluates two contrasting stream-mapping paradigms for Langent:
+  1. Legacy Uniform-Entropy XOR (One-Time Pad): Maps data over shared physical or
+     PRNG noise C = M ^ E. Demonstrates 1:1 bandwidth overhead (no compression)
+     and linear bit-error propagation under receiver environmental divergence.
+  2. Predictive Residual Stream (Predictive Processing): Replaces random noise with
+     a synchronized deterministic PredictiveModel. XORing reality against the model's
+     top prediction (R = M ^ M_hat) collapses stream entropy on structured data,
+     which arithmetic coding then compresses below 8 bits/byte.
 """
 
 import math
 import random
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
+
+from protocol import (
+    PredictiveModel,
+    arithmetic_decode_bytes,
+    arithmetic_encode_bytes,
+)
+from simulation import OnlineContextModel
+
+
+# ---------------------------------------------------------------------------
+# 1. Core Bitwise & Information-Theoretic Helpers
+# ---------------------------------------------------------------------------
 
 
 def compute_shannon_entropy(data: bytes) -> float:
@@ -66,7 +82,7 @@ def introduce_environmental_noise(
         byte_val = byte_arr[i]
         for bit_pos in range(8):
             if rng.random() < ber:
-                byte_val ^= (1 << bit_pos)
+                byte_val ^= 1 << bit_pos
                 flipped_bits += 1
         byte_arr[i] = byte_val
 
@@ -83,10 +99,14 @@ def calculate_hamming_distance(a: bytes, b: bytes) -> int:
     distance = 0
     for byte_a, byte_b in zip(a, b):
         diff = byte_a ^ byte_b
-        # Count set bits in diff
         distance += bin(diff).count("1")
 
     return distance
+
+
+# ---------------------------------------------------------------------------
+# 2. Legacy Uniform-Entropy XOR (OTP) Simulation
+# ---------------------------------------------------------------------------
 
 
 def run_xor_simulation(
@@ -123,7 +143,7 @@ def run_xor_simulation(
     message_bit_errors = calculate_hamming_distance(message, decrypted_message)
     total_bits = msg_len * 8
     actual_ber = message_bit_errors / total_bits if total_bits > 0 else 0.0
-    is_exact_match = (decrypted_message == message)
+    is_exact_match = decrypted_message == message
 
     return {
         "message_size": msg_len,
@@ -135,4 +155,129 @@ def run_xor_simulation(
         "pad_bits_diverged": pad_bits_diverged,
         "message_bit_errors": message_bit_errors,
         "measured_ber": round(actual_ber, 6),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Predictive Residual Stream (Predictive Processing Inversion)
+# ---------------------------------------------------------------------------
+
+
+def _argmax_symbol(model: PredictiveModel) -> int:
+    """Return the highest-probability symbol predicted by `model`'s current CDF."""
+    cdf = model.get_cdf()
+    best_sym = 0
+    best_freq = -1
+    for sym in range(len(cdf) - 1):
+        freq = cdf[sym + 1] - cdf[sym]
+        if freq > best_freq:
+            best_freq = freq
+            best_sym = sym
+    return best_sym
+
+
+def compute_predictive_residual(
+    message: bytes,
+    model: Optional[PredictiveModel] = None,
+) -> Tuple[bytes, bytes]:
+    """
+    Generate a prediction stream M_hat from `model` and compute the XOR residual
+    R = M ^ M_hat. Accurate predictions yield 0x00 bytes, sharply reducing the
+    empirical Shannon entropy of R on structured inputs.
+
+    Returns:
+        Tuple of (residual_bytes, predicted_bytes).
+    """
+    active_model = model if model is not None else OnlineContextModel()
+    residual = bytearray(len(message))
+    predicted = bytearray(len(message))
+
+    for i, actual_byte in enumerate(message):
+        pred_byte = _argmax_symbol(active_model)
+        predicted[i] = pred_byte
+        residual[i] = actual_byte ^ pred_byte
+        active_model.observe(actual_byte)
+
+    return bytes(residual), bytes(predicted)
+
+
+def reconstruct_from_residual(
+    residual: bytes,
+    model: Optional[PredictiveModel] = None,
+) -> bytes:
+    """
+    Losslessly reconstruct original message M from XOR residual R using an
+    identically synchronized `model`: M_t = R_t ^ M_hat_t, then model.observe(M_t).
+    """
+    active_model = model if model is not None else OnlineContextModel()
+    reconstructed = bytearray(len(residual))
+
+    for i, res_byte in enumerate(residual):
+        pred_byte = _argmax_symbol(active_model)
+        actual_byte = res_byte ^ pred_byte
+        reconstructed[i] = actual_byte
+        active_model.observe(actual_byte)
+
+    return bytes(reconstructed)
+
+
+def run_predictive_residual_simulation(
+    message: bytes,
+    encoder_model: Optional[PredictiveModel] = None,
+    decoder_model: Optional[PredictiveModel] = None,
+    state_desync_ber: float = 0.0,
+    noise_seed: Optional[int] = None,
+) -> Dict[str, Union[int, float, bool]]:
+    """
+    Simulate predictive residual mapping + arithmetic coding between Alice and Bob.
+
+    Contrasts directly with `run_xor_simulation`:
+      - Measures how much `residual_entropy` drops below `message_entropy` when
+        XORing against a shared predictor rather than uniform random noise.
+      - Packs the message into an arithmetic-coded bitstream using the shared predictor.
+      - Optionally injects `state_desync_ber` into the decoded residual stream to show
+        how state divergence affects synchronized predictors without per-packet resets.
+    """
+    enc_model = encoder_model if encoder_model is not None else OnlineContextModel()
+    dec_model = decoder_model if decoder_model is not None else OnlineContextModel()
+
+    # 1. Measure raw predictive residual entropy (R = M ^ M_hat)
+    enc_model.reset()
+    residual, predicted = compute_predictive_residual(message, model=enc_model)
+    zero_residual_bytes = sum(1 for b in residual if b == 0)
+
+    # 2. Arithmetic-encode message using the identical predictive model
+    enc_model.reset()
+    compressed_stream = arithmetic_encode_bytes(message, model=enc_model)
+
+    # 3. Decode on Bob's side
+    dec_model.reset()
+    decoded_message = arithmetic_decode_bytes(
+        compressed_stream, decoded_length=len(message), model=dec_model
+    )
+
+    # Optional desynchronization check on residual reconstruction
+    if state_desync_ber > 0.0:
+        noisy_residual, _ = introduce_environmental_noise(
+            residual, ber=state_desync_ber, seed=noise_seed
+        )
+        dec_model.reset()
+        decoded_message = reconstruct_from_residual(noisy_residual, model=dec_model)
+
+    msg_len = len(message)
+    bit_errors = calculate_hamming_distance(message, decoded_message)
+    total_bits = msg_len * 8
+    measured_ber = (bit_errors / total_bits) if total_bits > 0 else 0.0
+    bits_per_byte = (len(compressed_stream) * 8.0 / msg_len) if msg_len > 0 else 0.0
+
+    return {
+        "message_size": msg_len,
+        "compressed_size": len(compressed_stream),
+        "bits_per_input_byte": round(bits_per_byte, 4),
+        "exact_match": decoded_message == message,
+        "message_entropy": compute_shannon_entropy(message),
+        "residual_entropy": compute_shannon_entropy(residual),
+        "prediction_hit_rate": round(zero_residual_bytes / msg_len, 4) if msg_len > 0 else 0.0,
+        "message_bit_errors": bit_errors,
+        "measured_ber": round(measured_ber, 6),
     }
