@@ -3,7 +3,6 @@ Tests for export_embedded.py - C99 static n-gram table and rANS codec generation
 and parity against protocol.py / simulation.py.
 """
 
-import json
 import re
 import shutil
 import subprocess
@@ -122,6 +121,7 @@ def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
         f"""
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include "langent_ngram_table.h"
 #include "langent_rans.h"
@@ -155,26 +155,26 @@ int main(void) {{
         assert(langent_rans_enc_put(&enc, start, freq) == 0);
     }}
     size_t c_len = langent_rans_enc_finish(&enc);
-    assert(c_len == py_wire_len);
 
-    if (c_len != py_wire_len) {
-        fprintf(stderr, "length mismatch: c_len=%zu py_wire_len=%zu\n", c_len, py_wire_len);
-    }
+    if (c_len != py_wire_len) {{
+        fprintf(stderr, "length mismatch: c_len=%zu py_wire_len=%zu\\n", c_len, py_wire_len);
+    }}
     size_t min_len = c_len < py_wire_len ? c_len : py_wire_len;
-    for (size_t i = 0U; i < min_len; ++i) {
-        if (out_buf[i] != py_wire[i]) {
+    for (size_t i = 0U; i < min_len; ++i) {{
+        if (out_buf[i] != py_wire[i]) {{
             fprintf(
                 stderr,
-                "first diff at idx=%zu: c=0x%02x py=0x%02x (state=0x%08x)\n",
+                "first diff at idx=%zu: c=0x%02x py=0x%02x (state=0x%08x)\\n",
                 i,
                 (unsigned)out_buf[i],
                 (unsigned)py_wire[i],
                 (unsigned)enc.state
             );
             break;
-        }
-    }
-    
+        }}
+    }}
+
+    assert(c_len == py_wire_len);
     assert(memcmp(out_buf, py_wire, py_wire_len) == 0);
 
     /* Decode back in C99 rANS and verify exact byte recovery */
@@ -197,7 +197,6 @@ int main(void) {{
         langent_rans_dec_advance(&dec, start, freq);
     }}
     assert(memcmp(decoded, msg, msg_len) == 0);
-    {json.dumps(True) if False else ""}
     return 0;
 }}
 """,
