@@ -27,25 +27,24 @@ def _context_key_to_bytes(ctx_key: Tuple[int, ...], max_order: int) -> List[int]
     return trimmed
 
 
-def _counts_to_freqs(counts: Dict[int, int], alphabet_size: int = 256, total_scale: int = RANS_TOTAL) -> List[int]:
+def _counts_to_freqs(
+    counts: Dict[int, int],
+    alphabet_size: int = 256,
+    total_scale: int = RANS_TOTAL,
+) -> List[int]:
     """
     Convert sparse next-byte counts into integer frequencies summing to `total_scale`
-    using the exact same proportional + largest-remainder rounding as `quantize_cdf`.
+    via `protocol.quantize_cdf` so C99 tables match Python CDF boundaries.
     """
     raw_weights = [float(counts.get(sym, 0)) for sym in range(alphabet_size)]
     total_w = sum(raw_weights)
     if total_w <= 0.0:
-        base = total_scale // alphabet_size
-        rem = total_scale - base * alphabet_size
-        return [base + (1 if i < rem else 0) for i in range(alphabet_size)]
+        probs = [1.0 / alphabet_size] * alphabet_size
+    else:
+        probs = [w / total_w for w in raw_weights]
 
-    scaled = [w * total_scale / total_w for w in raw_weights]
-    floors = [int(x) for x in scaled]
-    remainder = total_scale - sum(floors)
-    order = sorted(range(alphabet_size), key=lambda i: (scaled[i] - floors[i], -i), reverse=True)
-    for i in order[:remainder]:
-        floors[i] += 1
-    return floors
+    cdf = quantize_cdf(probs, total=total_scale)
+    return [cdf[i + 1] - cdf[i] for i in range(alphabet_size)]
 
 
 def compile_ngram_c99(
@@ -61,7 +60,10 @@ def compile_ngram_c99(
     raw_contexts = getattr(model, "_counts", {}) or getattr(model, "counts", {}) or {}
 
     sorted_entries: List[Tuple[List[int], List[int]]] = []
-    for ctx_key, sym_counts in sorted(raw_contexts.items(), key=lambda item: _context_key_to_bytes(item[0], max_order)):
+    for ctx_key, sym_counts in sorted(
+        raw_contexts.items(),
+        key=lambda item: _context_key_to_bytes(item[0], max_order),
+    ):
         if not sym_counts:
             continue
         ctx_bytes = _context_key_to_bytes(tuple(int(b) & 0xFF for b in ctx_key), max_order)
@@ -107,19 +109,23 @@ const uint16_t *{symbol_prefix.lower()}_lookup_freqs(const uint8_t *history, siz
         ctx_rows.append("    {" + ", ".join("0U" for _ in range(max_order)) + "}")
         freq_rows.append("    {" + ", ".join(f"{f}U" for f in fallback_freqs) + "}")
 
+    ctx_rows_str = ",\n".join(ctx_rows)
+    freq_rows_str = ",\n".join(freq_rows)
+    fallback_str = ", ".join(f"{f}U" for f in fallback_freqs)
+
     source = f"""#include "{symbol_prefix.lower()}_table.h"
 #include <string.h>
 
 const uint8_t {ctx_arr}[{guard_count}U][{symbol_prefix}_MAX_ORDER] = {{
-{",\\n".join(ctx_rows)}
+{ctx_rows_str}
 }};
 
 const uint16_t {freq_arr}[{guard_count}U][{symbol_prefix}_ALPHABET_SIZE] = {{
-{",\\n".join(freq_rows)}
+{freq_rows_str}
 }};
 
 const uint16_t {fb_arr}[{symbol_prefix}_ALPHABET_SIZE] = {{
-    {", ".join(f"{f}U" for f in fallback_freqs)}
+    {fallback_str}
 }};
 
 static int {symbol_prefix.lower()}_find_exact(const uint8_t key[{symbol_prefix}_MAX_ORDER]) {{
