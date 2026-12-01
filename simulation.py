@@ -2,12 +2,14 @@
 simulation.py - Transmission Strategy Benchmark & Simulation Suite for Langent.
 
 Provides side-by-side empirical evaluation of:
-  1. Legacy Entropy-Pointer Encoding: Alice and Bob share a uniform PRNG/noise pool
-     and attempt offset/length dictionary matching (demonstrating negative compression).
-  2. Predictive Arithmetic Coding (CDC + 32-bit Integer Arithmetic Coder): Alice and
-     Bob share a deterministic predictive model (with optional base-prior pre-warming
-     and on-the-fly online adaptation) and transmit only residual surprise bits over
-     a framed wireless link.
+1. Legacy Entropy-Pointer Encoding: Alice and Bob share a uniform PRNG/noise pool
+   and attempt offset/length dictionary matching (demonstrating negative compression).
+2. Predictive Arithmetic Coding (CDC + 32-bit Integer Arithmetic / rANS Coder): Alice
+   and Bob share a deterministic predictive model (with optional pruned base-prior
+   pre-warming and on-the-fly online adaptation) and transmit only residual surprise
+   bits over a framed wireless link.
+3. Hutter Total-Cost Amortization Benchmark: Tracks upfront model parameter footprint
+   plus cumulative framed wire bytes across multi-message sessions.
 """
 
 import os
@@ -429,23 +431,77 @@ class NGramContextModel(BasePredictiveModel):
         step_weight: int = DEFAULT_STEP_WEIGHT * 2,
         prior_weight: int = 8,
         max_total: int = DEFAULT_MAX_TOTAL >> 1,
+        min_count: int = 1,
     ) -> "NGramContextModel":
-        """Pre-warm multi-order n-gram contexts from a shared reference corpus."""
+        """
+        Pre-warm multi-order n-gram contexts from a shared reference corpus,
+        optionally pruning `(context, next_byte)` transitions observed fewer than
+        `min_count` times in `corpus` to shrink `model_footprint_bytes()`.
+        """
+        if min_count < 1:
+            raise ValueError(f"min_count must be >= 1, got {min_count}")
+
         warmed = cls(
             order=order,
             vocab_size=vocab_size,
             step_weight=prior_weight,
             max_total=max_total,
         )
+        raw_hits: Dict[bytes, Dict[int, int]] = {}
+        hist = bytearray()
         for b in corpus:
+            if min_count > 1:
+                max_k = min(warmed._order, len(hist))
+                for k in range(1, max_k + 1):
+                    ctx = bytes(hist[-k:])
+                    bucket = raw_hits.setdefault(ctx, {})
+                    bucket[b] = bucket.get(b, 0) + 1
+                hist.append(b)
+                if len(hist) > warmed._order:
+                    del hist[0]
             warmed.observe(b)
+
+        base_contexts = warmed._contexts
+        if min_count > 1:
+            pruned: Dict[bytes, Dict[int, int]] = {}
+            for ctx, counts in base_contexts.items():
+                hits_bucket = raw_hits.get(ctx, {})
+                kept = {
+                    sym: cnt
+                    for sym, cnt in counts.items()
+                    if hits_bucket.get(sym, 0) >= min_count
+                }
+                if kept:
+                    pruned[ctx] = kept
+            base_contexts = pruned
+
         return cls(
             order=order,
             vocab_size=vocab_size,
             step_weight=step_weight,
             max_total=max_total,
-            base_contexts=warmed._contexts,
+            base_contexts=base_contexts,
         )
+
+    def prune(self, min_weight: int) -> int:
+        """
+        In-place remove static base-prior transitions whose stored weight is below
+        `min_weight`. Returns the number of pruned `(context, symbol)` entries.
+        """
+        if min_weight <= 1:
+            return 0
+        removed = 0
+        for ctx in list(self._base_contexts.keys()):
+            counts = self._base_contexts[ctx]
+            before = len(counts)
+            kept = {s: w for s, w in counts.items() if w >= min_weight}
+            removed += before - len(kept)
+            if kept:
+                self._base_contexts[ctx] = kept
+            else:
+                del self._base_contexts[ctx]
+        self.reset()
+        return removed
 
     def model_footprint_bytes(self) -> int:
         """Approximate serialized footprint of sparse context entries (6 bytes/entry)."""
@@ -528,11 +584,11 @@ def run_predictive_simulation(
     Executes an end-to-end predictive arithmetic coding transmission between Alice and Bob.
 
     Measures:
-      - `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
-      - `compression_ratio`: Compressed payload bytes / raw bytes.
-      - `wire_compression_ratio`: Total framed wire bytes (with headers + CRC32) / raw bytes.
-      - `encode_time_sec` & `decode_time_sec`: Compute time traded for bandwidth savings.
-      - `verified`: Exact lossless round-trip verification.
+    - `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
+    - `compression_ratio`: Compressed payload bytes / raw bytes.
+    - `wire_compression_ratio`: Total framed wire bytes (with headers + CRC32) / raw bytes.
+    - `encode_time_sec` & `decode_time_sec`: Compute time traded for bandwidth savings.
+    - `verified`: Exact lossless round-trip verification.
     """
     enc_model = encoder_model if encoder_model is not None else OnlineContextModel()
     dec_model = decoder_model if decoder_model is not None else OnlineContextModel()
@@ -653,6 +709,7 @@ def compare_transmission_strategies(
         "predictive_arithmetic_cdc": predictive_metrics,
     }
 
+
 # ---------------------------------------------------------------------------
 # 3. Hutter Total-Cost Amortization Benchmark
 # ---------------------------------------------------------------------------
@@ -680,6 +737,7 @@ def benchmark_hutter_amortization(
     max_packet_size: int = DEFAULT_MAX_PACKET_SIZE,
     reset_model_per_packet: bool = True,
     keyframe_interval: int = 0,
+    min_count: int = 1,
     extra_models: Optional[Sequence[Tuple[str, PredictiveModel, Optional[int]]]] = None,
 ) -> Dict[str, object]:
     """
@@ -691,8 +749,9 @@ def benchmark_hutter_amortization(
       2. `zlib_per_message`: Standard per-message zlib level-6 framed packets (0 B model footprint).
       3. `ngram_zero_prior`: Cold-start Order-4 NGramContextModel (0 B serialized prior).
       4. `ngram_prewarmed`: Corpus-warmed NGramContextModel (charged `model_footprint_bytes()`).
-      5. `context_prewarmed`: Corpus-warmed Order-1 OnlineContextModel (charged 131,072 B).
-      6. Any custom `(name, model, explicit_footprint_override)` tuples in `extra_models`.
+      5. `ngram_pruned_m{min_count}`: Frequency-pruned NGramContextModel when `min_count > 1`.
+      6. `context_prewarmed`: Corpus-warmed Order-1 OnlineContextModel (charged 131,072 B).
+      7. Any custom `(name, model, explicit_footprint_override)` tuples in `extra_models`.
 
     Returns:
         Dictionary containing `message_count`, `total_raw_bytes`, and per-strategy
@@ -711,8 +770,18 @@ def benchmark_hutter_amortization(
     ]
 
     if prior_corpus:
-        warm_ngram = NGramContextModel.from_corpus(prior_corpus)
+        warm_ngram = NGramContextModel.from_corpus(prior_corpus, min_count=1)
         strategies.append(("ngram_prewarmed", warm_ngram, warm_ngram.model_footprint_bytes()))
+
+        if min_count > 1:
+            pruned_ngram = NGramContextModel.from_corpus(prior_corpus, min_count=min_count)
+            strategies.append(
+                (
+                    f"ngram_pruned_m{min_count}",
+                    pruned_ngram,
+                    pruned_ngram.model_footprint_bytes(),
+                )
+            )
 
         warm_ctx = OnlineContextModel.from_corpus(prior_corpus)
         strategies.append(("context_prewarmed", warm_ctx, warm_ctx.model_footprint_bytes()))
@@ -821,6 +890,48 @@ def benchmark_hutter_amortization(
         "cumulative_raw_bytes": cum_raw,
         "strategies": results,
     }
+
+
+def benchmark_short_telemetry_frames(
+    num_frames: int = 60,
+    min_count: int = 2,
+    coder: str = CODER_ARITHMETIC,
+) -> Dict[str, object]:
+    """
+    Generate realistic ~256-byte structured JSON telemetry frames and benchmark
+    Hutter total-cost amortization (pruned NGram vs. unpruned NGram vs. zlib_per_message).
+    """
+    prior_lines = [
+        f'{{"node":"strat-{i % 4:02d}","seq":{1000 + i},"alt_m":{24100.0 + i * 3.5:.1f},'
+        f'"temp_c":{-54.2 + (i % 7) * 0.3:.1f},"batt_v":{16.4 - (i % 5) * 0.1:.1f},'
+        f'"gps_fix":3,"gnss_sats":{11 + (i % 4)},"link":"915MHz","status":"NOMINAL"}}\n'.encode(
+            "utf-8"
+        )
+        for i in range(48)
+    ]
+    prior_corpus = b"".join(prior_lines)
+
+    frames: List[bytes] = []
+    for i in range(num_frames):
+        rec_a = (
+            f'{{"node":"strat-{i % 4:02d}","seq":{2000 + i * 2},"alt_m":{24500.0 + i * 2.1:.1f},'
+            f'"temp_c":{-53.8 + (i % 6) * 0.2:.1f},"batt_v":16.2,"gps_fix":3,"gnss_sats":12,'
+            f'"link":"915MHz","status":"NOMINAL"}}\n'
+        )
+        rec_b = (
+            f'{{"node":"strat-{(i + 1) % 4:02d}","seq":{2001 + i * 2},"alt_m":{24510.5 + i * 2.1:.1f},'
+            f'"temp_c":{-54.0 + (i % 6) * 0.2:.1f},"batt_v":16.1,"gps_fix":3,"gnss_sats":13,'
+            f'"link":"915MHz","status":"NOMINAL"}}\n'
+        )
+        frames.append((rec_a + rec_b).encode("utf-8")[:256])
+
+    return benchmark_hutter_amortization(
+        frames,
+        prior_corpus=prior_corpus,
+        coder=coder,
+        min_count=min_count,
+    )
+
 
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
