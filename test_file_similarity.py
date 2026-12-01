@@ -46,6 +46,7 @@ from simulation import (
     NGramContextModel,
     OnlineContextModel,
     benchmark_hutter_amortization,
+    benchmark_short_telemetry_frames,
     compare_transmission_strategies,
     decode_transmission,
     encode_transmission,
