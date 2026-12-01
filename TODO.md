@@ -1,5 +1,33 @@
 # Langent Project Roadmap & TODO
 
+The consolidated roadmap at the bottom cleanly deduplicates the earlier drafts, and the **Explicit Disposition Log** is a strong addition—it keeps falsified paths (RF noise sync, uniform-entropy pointer indexing, float CDFs) from creeping back into future iterations.
+
+## Task Triage & Dependency Order
+
+| Task | Core Deliverable | Primary Payoff | Dependencies / Notes |
+| --- | --- | --- | --- |
+| **Task 4 (Part 2)** | `cache_prompt: true` + `id_slot` in `llm_predictor.py` | Immediate 5–10× latency drop on local `llama-server` runs | Zero architectural risk; quickest standalone win |
+| **Task 5** | LoRaWAN / `RNode` ADR, ToA (ms), SX1262 energy ($\text{mJ}$) | Grounds all future benchmarks in real airtime & FCC 400 ms dwell limits | Pure math in `simulation.py`; informs Task 1 & Task 2 trade-offs |
+| **Task 2** | $\text{GF}(2^8)$ $K$-of-$N$ erasure coding (`fec.py` + `protocol.py`) | Eliminates ARQ retries on multi-fragment US915 DR0 (`11 B` MTU) bursts | Reuses existing $\text{GF}(2^8)$ arithmetic in `fec.py` |
+| **Task 1** | Native Reticulum (`RNS`) & `LXMF` transport (`reticulum_transport.py`) | Real benchtop RF testing over SX1262 `RNode` / `AutoInterface` | Pairs naturally with Task 4's `PacketReceipt` proof-keyed context |
+| **Task 3** | C99 / `no_std` Rust static n-gram + rANS (`export_embedded.py`) | Runs **35.5 B/frame** telemetry directly on STM32 / ESP32-S3 + SX1262 | Highest long-term hardware leverage; requires strict bit-exact test vectors |
+
+---
+
+## Two Spec Details Worth Locking Early
+
+* **Split Task 4 into two commits:** Wiring `"cache_prompt": True` and `"id_slot"` into `llm_predictor.py` takes minutes and immediately speeds up every benchmark you run from here on. The ACK/proof-synchronized rolling context window (`ctx_id` epoch tracking + fallback to static schema) is a state-machine change that belongs in its own PR alongside `RNS.PacketReceipt` hooks.
+* **Lock `quantize_cdf` tie-breaking before Task 3:** For the C99 and `no_std` Rust encoders to stay bit-exact with `protocol.py`, any deterministic tie-breaking in frequency rounding or largest-remainder allocation inside `quantize_cdf` should be frozen and exported as a canonical JSON/binary test vector suite first.
+
+---
+
+## Suggested Execution Sequence
+
+1. **Quick win:** Land `cache_prompt` + `id_slot` pinning in `llm_predictor.py` and the SX1262 Time-on-Air / FCC dwell-time profiler (**Task 5**) so every subsequent change is measured in milliseconds of airtime and millijoules.
+2. **Link resilience:** Implement $\text{GF}(2^8)$ $K$-of-$N$ erasure coding (**Task 2**) so multi-fragment streams survive packet drops without ARQ.
+3. **Hardware & mesh:** Build either the Reticulum/LXMF transport (**Task 1**) or the C99/`no_std` Rust static n-gram + rANS exporter (**Task 3**), depending on whether you want live `RNode` mesh packets or ESP32-S3/STM32 firmware running first.
+
+   
 ## Completed Tasks
 - [x] Rename `test file similarity2.py` to `test_file_similarity.py` (adheres to PEP 8 snake_case conventions).
 - [x] Modernize code to Python 3 with strict binary mode (`bytes`) support.
@@ -92,3 +120,104 @@ High-leverage features to consider next, ordered by impact on real LoRaWAN and e
 
 * **Problem:** Testing stops at `LossyWirelessChannel` simulation rather than pushing compact frames over physical sub-GHz hardware.
 * **Feature:** Add a thin framing bridge (`transport.py`) that wraps serialized `Packet` bytes into KISS serial frames or Reticulum/LXMF `Packet` payloads for benchtop RF testing between two USB-connected LoRa transceivers.
+
+* # Langent Project Roadmap & TODO
+
+**Core Principle:** Every architectural hypothesis, feature, and protocol change in Langent is tracked to resolution. No feature or line of inquiry is silently dropped—ideas falsified by information theory or superseded by superior designs are explicitly documented with the empirical and theoretical rationale behind their disposition.
+
+---
+
+## 1. Completed Tasks
+
+### A. Core Tooling, CLI & Packaging
+- [x] **Codebase Standardization (`test_file_similarity.py`):** Renamed `test file similarity2.py` to `test_file_similarity.py` to adhere to PEP 8 module naming conventions.
+- [x] **Python 3 Binary Modernization:** Migrated all pattern-matching, chunking, and framing routines to strict Python 3 `bytes` / `bytearray` operations.
+- [x] **Flexible `argparse` CLI (`test_file_similarity.py`):** Replaced hardcoded Windows paths (`C:\Users\Owner\...`) with modular subcommands (`downloads`, `file`, `rabin`, `simulate`, `predict`, `xor`, `channel`, `cdc`, `benchmark`, `amortize`) and shared framing/LLM option groups (`_add_framing_args`, `_add_llm_args`).
+- [x] **Standard Packaging (`pyproject.toml`):** Configured standard Python packaging exposing the `langent` console entry point.
+- [x] **Automated Test Suite (`tests/`):** Built a comprehensive `pytest` suite (`test_cdc.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`) covering edge cases, bit-exact round-trip invariants, CLI invocations, and channel fault recovery.
+- [x] **End-to-End Verification Script (`run_sim`):** Maintained an automated end-to-end validation runner executing `pytest -v`, built-in strategy comparisons, offline n-gram/FEC simulations, and live local LLM endpoint checks.
+
+### B. Pattern Matching, CDC & Legacy Baseline Falsification
+- [x] **Hardened Rabin-Karp Matcher (`rabin_karp_matcher` & `stream_rabin_karp_matcher`):** Implemented in-memory and constant-memory chunked streaming Rabin-Karp search with rolling polynomial hashes, boundary checks for empty inputs or `len(pattern) > len(text)`, and a throughput benchmark (`benchmark`).
+- [x] **Legacy Entropy-Pointer Baseline (`simulation.py` / `simulate`):** Implemented the Alice/Bob uniform-entropy pointer simulator (`EntropyStream`, `encode_transmission`, `decode_transmission`) to empirically benchmark and falsify dictionary indexing against uniform random streams.
+- [x] **XOR Stream & Predictive Residual Simulator (`xor_stream.py` / `xor`):** Implemented One-Time Pad XOR simulation alongside physical RF noise divergence modeling (`--ber`) and predictive residual entropy collapse (`R = M ^ M_hat`, `--predictive`).
+- [x] **Content-Defined Chunking & Shared Context Cache (`cdc.py` / `cdc`):** Implemented rolling-hash CDC (`chunk_data`, `evaluate_chunk_overlap`, `SharedContextCache`, `encode_cdc_packets`) to align entropy coder resets along shift-resilient boundaries and deduplicate shared reference blocks at zero wire cost.
+
+### C. Entropy Coders & Predictive Models
+- [x] **32-Bit Integer Arithmetic Coder (`protocol.py`):** Implemented finite-precision `ArithmeticEncoder` and `ArithmeticDecoder` using Rissanen–Pasco integer renormalization (`16-bit` quantized CDF precision) to eliminate floating-point drift across heterogeneous CPUs.
+- [x] **Integer-State rANS Backend (`protocol.py` / `--coder rans`):** Implemented Duda's single-integer-state `RANSEncoder` and `RANSDecoder` with deterministic CDF rescaling (`quantize_cdf`) for fast byte-aligned renormalization.
+- [x] **Local Deterministic Predictors (`protocol.py` & `simulation.py`):**
+  - `AdaptiveByteModel`: Zero-footprint unigram Laplace predictor with periodic integer halving.
+  - `OnlineContextModel`: Order-1 Markov predictor (`256 x 256` context table) with online adaptation.
+  - `NGramContextModel`: Sparse variable-order (up to Order-4) context predictor supporting corpus pre-warming (`from_corpus`) and frequency pruning (`min_count`, reducing table footprint to `5,184 B`).
+- [x] **Network-Port LLM Predictor & Subword BPE Token Streams (`llm_predictor.py`):**
+  - Implemented `LLMPredictiveModel` (byte-level) and `LLMTokenPredictiveModel` (`FLAG_TOKEN_STREAM`, greedy longest-prefix subword matching with 1 predictor step per multi-byte token).
+  - Supported both `llama.cpp` native `/completion` (`completion_probabilities`) and OpenAI-compatible `/v1/completions` (`logprobs`) endpoints with deterministic top-$K$ sorting and integer CDF quantization.
+  - Added out-of-band static schema priming (`--llm-system-prompt` / `--llm-system-prompt-file`) to eliminate cold-start entropy on short packets at zero wire cost.
+
+### D. Framing, Wireless Resilience, LoRaWAN Optimization & Hutter Accounting
+- [x] **Framed Binary Protocol v2 (`protocol.py`):** Implemented `Packet` serialization/deserialization with magic bytes (`LN`), protocol version, flags, sequence numbers, exact `decoded_length` termination, and CRC32 integrity checks.
+- [x] **Packet-Isolated & Sliding-Window Context Carryover (`protocol.py` / `channel`):** Supported per-packet coder/model resets (`state_reset=True`) for drop isolation as well as multi-packet model carryover (`state_reset=False`) bounded by periodic keyframes (`--keyframe-interval`).
+- [x] **Reed-Solomon Forward Error Correction (`fec.py` / `--fec-nsym`):** Implemented pure-Python $\text{GF}(2^8)$ Reed-Solomon block coding integrated into `Packet` framing and `LossyWirelessChannel`, including automatic MTU parity reservation (`_max_frame_bytes_for_fec`) so post-FEC wire frames never exceed `--max-packet-size`.
+- [x] **2-Byte Compact LoRaWAN Framing (`--compact-lorawan`):** Implemented `FLAG_COMPACT_HEADER` (`[flags, seq]`, eliding redundant sequence and CRC fields already guaranteed by LoRaWAN MAC `FCnt` and `MIC`) paired with stream-level compress-before-fragment MTU slicing (`FLAG_STREAM_FRAGMENT`). Achieved **37.9 B/frame** (**1.1844 bits/byte**, single-packet US915 DR1 delivery within the `53 B` MTU) using `Qwen3.5-9B-Q4_K_M`.
+- [x] **Hutter Total-Cost Amortization (`simulation.py` / `amortize`):** Implemented `benchmark_hutter_amortization` and `benchmark_short_telemetry_frames` to measure total system cost (`model_footprint_bytes + cumulative_wire_bytes`) and exact break-even message counts against raw transmission and `zlib_per_message`.
+- [x] **Documentation (`README.md`):** Documented the information-theoretic critique, predictive coding architecture, LoRaWAN US915 DR1 benchmark results, and CLI quickstart workflows.
+
+---
+
+## 2. Explicit Disposition Log (Dropped or Superseded Approaches)
+
+The following concepts from the original hypothesis were investigated, simulated, and **explicitly retired** for the documented reasons below:
+
+- [x] ~~**Physical RF Noise Synchronization as a Shared Entropy Source**~~ *(Dropped — Physical Layer Divergence)*
+  - **Original Idea:** Have Alice and Bob capture ambient wireless RF noise simultaneously and use the raw waveform as a shared dictionary or XOR pad.
+  - **Why Dropped:** Thermal noise ($k_B T B$), independent receiver front-end tolerances, spatial multipath phase shifts, and quantum shot noise ensure two physical receivers never capture bit-identical streams. Verified in `xor_stream.py` (`introduce_environmental_noise`): even minuscule bit divergence destroys stream alignment without an error-correcting backchannel larger than the message itself.
+- [x] ~~**Uniform Random Stream Offset Indexing (`simulate` Pointer Compression)**~~ *(Dropped — Information-Theoretic Limit)*
+  - **Original Idea:** Search a shared PRNG or true-RNG stream $E$ for matching byte substrings and transmit `(offset, length)` pointers instead of literal bytes.
+  - **Why Dropped:** Uniform random data has maximum Shannon entropy ($H = 1\text{ bit/bit}$). Finding an $N$-bit match requires searching $\mathcal{O}(2^N)$ symbols on average; encoding the address into that search space requires $\ge N$ bits, resulting in guaranteed net expansion rather than compression (empirically confirmed via `simulation.py`).
+- [x] ~~**Raw XOR One-Time Pad Coding (`C = M ^ E`) for Bandwidth Compression**~~ *(Dropped — Zero Compression Gain)*
+  - **Original Idea:** XOR the plaintext message against a shared random stream $E$ to save bandwidth.
+  - **Why Dropped:** Bitwise XOR with uniform noise provides information-theoretic secrecy, not source compression. The pre-shared pad $E$ must be at least as long as $M$ ($1:1$ ratio) and cannot be compressed. Superseded by **predictive residual coding** (`R = M ^ M_hat`) fed into finite-precision arithmetic/rANS entropy coders.
+- [x] ~~**Floating-Point Neural Logit / Softmax CDF Quantization**~~ *(Dropped — Cross-Platform Determinism Hazard)*
+  - **Original Idea:** Compute softmax probabilities and cumulative intervals using IEEE-754 `float32`/`float64` arithmetic on sender and receiver.
+  - **Why Dropped:** Minor differences in SIMD reduction order, fused multiply-add (FMA), or CPU/GPU math libraries cause 1-ULP rounding differences in CDF boundaries, which desynchronizes arithmetic/rANS decoders mid-stream. Replaced with deterministic integer CDF scaling (`quantize_cdf` and `16-bit` integer frequency tables).
+
+---
+
+## 3. Active & Upcoming Roadmap (Full Specifications)
+
+### Task 1: Native Reticulum (`RNS`) & LXMF Mesh Transport (`reticulum_transport.py`)
+- **Objective:** Integrate Langent as a payload compression and framing layer over the **Reticulum Network Stack (`RNS`)** and **LXMF**, enabling encrypted, delay-tolerant predictive messaging over SX1262 `RNode` LoRa radios, packet radio, and `AutoInterface` local meshes.
+- **Scope & Deliverables:**
+  1. **`RNS.Packet` Single-Hop Compact Adapter:** Map Langent's 2-byte compact frame (`FLAG_COMPACT_HEADER`) onto `RNS.Packet` payloads (`465 B` encrypted MDU), delegating destination addressing, Ed25519/X25519 encryption, and IFAC/HMAC integrity to Reticulum while fitting ~2–3 KB of structured JSON/logs into a single mesh packet.
+  2. **`RNS.Link` Stateful Sliding-Window Channel:** Leverage `RNS.Link` ordered delivery and cryptographic `PacketReceipt` proofs to run Langent with `state_reset=False` across multi-packet sessions, compounding predictor adaptation without risking silent CDF drift.
+  3. **`LXMF` Store-and-Forward Payload Wrapper:** Embed self-contained predictive frames (`state_reset=True`) inside `LXMF.LXMessage` fields for intermittent multi-hop LoRa/satellite relays where both endpoints hold shared model weights or pruned n-gram tables.
+  4. **Offline Loopback & Mock `RNS` Test Suite (`tests/test_reticulum_transport.py`):** Verify end-to-end framing, MTU enforcement, proof-triggered context updates, and packet-loss fallback without requiring physical radio hardware in CI.
+
+### Task 2: Cross-Packet $K$-of-$N$ Systematic Erasure Coding (`fec.py` & `protocol.py`)
+- **Objective:** Protect multi-fragment compressed streams (`FLAG_STREAM_FRAGMENT`) against whole-packet drops—critical for ultra-low-MTU links such as LoRaWAN US915 DR0 (`11 B` MTU, where a 37.9 B stream spans 4 packets) or lossy multi-hop `RNode` mesh links.
+- **Scope & Deliverables:**
+  1. **$\text{GF}(2^8)$ Systematic Erasure Encoder/Decoder (`fec.py`):** Encode $K$ equal-length compressed fragments into $N = K + M$ packets ($K$ original data fragments + $M$ parity fragments) using Cauchy or Vandermonde matrices over $\text{GF}(2^8)$.
+  2. **Protocol & CLI Integration (`protocol.py` & `test_file_similarity.py`):** Add `--erasure-parity` (`fec_packets`) to `fragment_payload`, `simulate_packet_transfer`, and the `channel` CLI subcommand so the receiver reconstructs the full compressed bitstream from any $K$ surviving packets without uplink ARQ retries.
+  3. **Verification (`tests/test_fec_erasure.py`):** Validate recovery across arbitrary $M$-packet drop patterns at 11-byte and 53-byte MTUs.
+
+### Task 3: Embedded C99 & `no_std` Rust Static N-Gram + rANS Codec (`export_embedded.py`)
+- **Objective:** Enable constrained end nodes (STM32 / ESP32-S3 + SX1262) that cannot run Python or multi-billion-parameter LLMs to compress uplink telemetry at **35.5 B/frame** using pre-warmed, pruned n-gram tables (`ngram_pruned_m2`, `5,184 B` Flash footprint).
+- **Scope & Deliverables:**
+  1. **Static Table Compiler (`export_embedded.py`):** Serialize a pruned `NGramContextModel` into flat, zero-allocation C99 `const` lookup arrays (and an equivalent `no_std` Rust module) with deterministic binary-search context lookup.
+  2. **Standalone Integer-Only rANS & Compact Framer (`embedded/langent_rans.h`, `embedded/langent_rans.c`):** Implement `quantize_cdf`, `RANSEncoder`, `RANSDecoder`, and the 2-byte compact LoRaWAN header (`[flags, seq]`) in pure C99 using only `uint32_t`/`uint16_t`/`uint8_t` arithmetic (`malloc`-free).
+  3. **Bit-Exact Cross-Language Test Harness (`tests/test_embedded_parity.py`):** Compile the C99 reference via `gcc`/`clang` (when available in CI) and assert byte-for-byte identical compressed output against `protocol.py` across 100 telemetry test vectors.
+
+### Task 4: Proof/ACK-Synchronized Rolling Context Window & `llama.cpp` Slot Pinning (`llm_predictor.py` & `protocol.py`)
+- **Objective:** Exploit frame-to-frame temporal correlation across sequential telemetry readings (`alt_m`, `temp_c`, `batt_v`, coordinates) without risking desynchronization when an uplink packet is lost.
+- **Scope & Deliverables:**
+  1. **Confirmed-History Context Keying:** Key the shared predictor's dynamic context prefix off the last confirmed LoRaWAN `FCnt` ACK or Reticulum `RNS.PacketReceipt` proof (tracked via a 1-byte context epoch ID). When frame $N - 1$ is confirmed delivered, both endpoints prepend frame $N - 1$ to the static schema prefix when coding frame $N$; on a missed ACK/proof, both fall back deterministically to the static schema prefix alone.
+  2. **Explicit KV-Cache Slot Pinning (`llm_predictor.py`):** Add `--llm-slot` and pass `"cache_prompt": True` / `"id_slot"` in `llama.cpp` `/completion` payloads so concurrent telemetry streams never evict each other's cached schema prefix.
+  3. **Benchmark & Verification:** Measure bits/byte reduction on time-series telemetry trajectories with simulated 10–20% packet loss.
+
+### Task 5: LoRaWAN & `RNode` Regional ADR / Time-on-Air / Energy Profiler (`simulation.py`)
+- **Objective:** Ground wireless benchmarks in physical radio constraints (symbol airtime, FCC dwell time, and SX1262 battery energy) rather than raw byte counts alone.
+- **Scope & Deliverables:**
+  1. **Regional & Modulation Presets:** Add `--lora-region` (`US915`, `EU868`), `--dr` (`DR0`–`DR4`), and Reticulum `RNode` (`SF`, `BW`, `CR`) profiles that automatically configure `max_packet_size`.
+  2. **Semtech SX1262 Airtime & Energy Calculator:** Compute exact LoRa packet Time-on-Air (ms, accounting for preamble, explicit/implicit header, low-data-rate optimization, and coding rate), transmit energy ($\text{mJ}$ at $+14/+22\text{ dBm}$), and FCC 400 ms US915 dwell-time compliance flags.
+  3. **Adaptive FEC Stepping:** Automatically select the maximum `fec_nsym` that fits within the remaining MTU headroom after compression.
