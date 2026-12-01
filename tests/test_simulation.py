@@ -106,8 +106,7 @@ class TestPredictiveSimulation:
         structured = (
             b"We the People of the United States, in Order to form a more perfect Union, "
             b"establish Justice, insure domestic Tranquility, provide for the common defence. "
-            * 15
-        )
+        ) * 15
         res_struct = run_predictive_simulation(structured, use_cdc=False)
         assert res_struct["verified"] is True
         assert res_struct["compression_ratio"] < 0.6
@@ -216,8 +215,7 @@ class TestPredictiveSimulation:
         # 2. Verify benchmark_hutter_amortization directly with custom repeated messages at 53 B MTU
         prior = (
             b'{"node":"strat-00","seq":100,"alt_m":24100.0,"temp_c":-54.2,"status":"NOMINAL"}\n'
-            * 16
-        )
+        ) * 16
         msgs = [
             f'{{"node":"strat-01","seq":{200 + i},"alt_m":24200.0,"temp_c":-53.9,"status":"NOMINAL"}}\n'.encode(
                 "utf-8"
@@ -239,7 +237,8 @@ class TestPredictiveSimulation:
             direct_strats["zlib_per_message"]["steady_state_bits_per_byte"]
         )
         assert direct_strats["raw_framed"]["break_even_vs_raw"] == 1
-    
+
+
 class TestStreamingRabinKarp:
     def test_streaming_matches_in_memory(self):
         data = b"0123456789" * 50 + b"MATCH_HERE" + b"0123456789" * 20 + b"MATCH_HERE"
@@ -253,6 +252,7 @@ class TestStreamingRabinKarp:
         assert list(stream_rabin_karp_matcher(io.BytesIO(b""), b"abc")) == []
         assert list(stream_rabin_karp_matcher(io.BytesIO(b"ab"), b"abc")) == []
         assert list(stream_rabin_karp_matcher(io.BytesIO(b"abc"), b"")) == []
+
 
 class TestLoRaWANADRAndSX1262Profiling:
     def test_lorawan_regional_presets_and_mtu(self):
@@ -279,6 +279,7 @@ class TestLoRaWANADRAndSX1262Profiling:
         assert single_prof["any_dwell_violation"] is False
         assert single_prof["total_time_on_air_ms"] < multi_prof["total_time_on_air_ms"]
         assert single_prof["total_energy_mj"] < multi_prof["total_energy_mj"]
+
 
 class TestExtendedCLI:
     def test_cli_streaming_rabin(self, tmp_path, capsys):
@@ -317,3 +318,30 @@ class TestExtendedCLI:
         captured = capsys.readouterr()
         assert "=== Hutter Total-Cost Amortization Report ===" in captured.out
         assert "ngram_prewarmed" in captured.out
+
+    def test_cli_amortize_with_lorawan_sx1262_profile(self, capsys):
+        rc = main(
+            [
+                "amortize",
+                "--telemetry-frames",
+                "--repeats",
+                "10",
+                "--min-count",
+                "2",
+                "--max-packet-size",
+                "53",
+                "--compact-lorawan",
+                "--lora-region",
+                "US915",
+                "--dr",
+                "1",
+                "--tx-power-dbm",
+                "20.0",
+            ]
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "=== SX1262 Radio Profile (US915 DR1" in out
+        assert "ToA(ms)" in out
+        assert "Energy(mJ)" in out
+        assert "ngram_pruned_m2" in out
