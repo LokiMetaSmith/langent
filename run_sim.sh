@@ -5,6 +5,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 export PYTHONPATH="$ROOT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 
+LLM_HOST="${LLM_HOST:-127.0.0.1}"
+LLM_PORT="${LLM_PORT:-8080}"
+LLM_MODEL="${LLM_MODEL:-Qwen3.5-9B-Q4_K_M}"
+LLM_ENDPOINT="${LLM_ENDPOINT:-/completion}"
+
 echo "============================================================"
 echo "1. Running Langent Test Suite (pytest)"
 echo "============================================================"
@@ -56,6 +61,32 @@ echo "--- [I] Short 256-Byte Telemetry Frames: Pruned NGram vs. zlib ---"
 python3 test_file_similarity.py amortize --telemetry-frames --repeats 60 --min-count 2 --coder rans
 
 echo ""
-echo "--- [j] LLM predictor ---"
-python3 test_file_similarity.py channel -t README.md --model llm --token-stream --llm-host 127.0.0.1 --llm-port 8080 --llm-endpoint /completion --coder rans
-#python3 test_file_similarity.py predict -t README.md --model llm --token-stream --llm-host 100.64.0.12 --llm-port 8000
+echo "--- [J] LoRaWAN US915 DR1 (53 B MTU) Compact Framing + Reed-Solomon FEC ---"
+python3 test_file_similarity.py channel -t README.md --model ngram --prior-file simulation.py \
+  --coder rans --max-packet-size 53 --compact-lorawan --corruption-rate 0.5 --fec-nsym 4 --seed 42
+
+echo ""
+echo "--- [K] LoRaWAN US915 DR1 (53 B MTU) Hutter Amortization (Compact 2 B Header) ---"
+python3 test_file_similarity.py amortize --telemetry-frames --repeats 50 --min-count 2 \
+  --max-packet-size 53 --compact-lorawan --coder rans
+
+echo ""
+echo "============================================================"
+echo "4. Running Live Local LLM Predictor & LoRaWAN DR1 Benchmarks"
+echo "============================================================"
+if python3 -c "import socket; s=socket.create_connection(('${LLM_HOST}', ${LLM_PORT}), timeout=1.0); s.close()" 2>/dev/null; then
+  echo "--- [L] LLM Subword Token Stream Channel Simulation (README.md) ---"
+  python3 test_file_similarity.py channel -t README.md --model llm --token-stream \
+    --llm-host "$LLM_HOST" --llm-port "$LLM_PORT" --llm-model "$LLM_MODEL" \
+    --llm-endpoint "$LLM_ENDPOINT" --coder rans
+
+  echo ""
+  echo "--- [M] LoRaWAN US915 DR1 (53 B MTU) Schema-Primed Subword LLM Amortization ---"
+  python3 test_file_similarity.py amortize --telemetry-frames --repeats 10 --min-count 2 \
+    --max-packet-size 53 --compact-lorawan \
+    --include-llm --llm-host "$LLM_HOST" --llm-port "$LLM_PORT" --llm-model "$LLM_MODEL" \
+    --llm-endpoint "$LLM_ENDPOINT" --coder rans \
+    --llm-system-prompt '{"node":"strat-00","seq":1000,"alt_m":24100.0,"temp_c":-54.2,"batt_v":16.4,"gps_fix":3,"gnss_sats":11,"link":"915MHz","status":"NOMINAL"}'
+else
+  echo "Skipping [L] & [M]: LLM server not reachable at ${LLM_HOST}:${LLM_PORT}"
+fi
