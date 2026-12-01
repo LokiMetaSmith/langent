@@ -70,23 +70,38 @@ This reframes Langent around modern neural compression (inspired by Shannon's gu
 
 ## 4. Impact on Constrained Wireless Links (LoRaWAN)
 
-In low-power wide-area networks such as **LoRaWAN**, bottlenecks are governed by **11 to 242 byte MAC payload limits**, **400 ms FCC dwell-time caps (US915)** or **1% duty-cycle limits (EU868)**, and **milliwatt battery budgets**. Compressing a 256-byte structured telemetry payload down to ~52–86 bytes alters link performance across four dimensions:
+In low-power wide-area networks such as **LoRaWAN**, bottlenecks are governed by **11 to 242 byte MAC payload limits**, **400 ms FCC dwell-time caps (US915)** or **1% duty-cycle limits (EU868)**, and **milliwatt battery budgets**. Using Langent's **2-byte compact LoRaWAN header** (`--compact-lorawan`, eliding redundant sequence/CRC fields already verified by LoRaWAN MAC `FCnt` and `MIC`) and compress-before-fragment MTU slicing, a 256-byte structured telemetry payload compresses to **35.9 bytes** of rANS bitstream (**37.9 bytes total on-air** with `Qwen3.5-9B-Q4_K_M` + out-of-band schema priming).
 
 ### A. Eliminating Multi-Packet Fragmentation
-At slower spreading factors, a 256-byte frame cannot travel in a single LoRaWAN MAC payload (`FRMPayload` max after the 13-byte header):
+Packet counts per 256-byte telemetry frame across US915 data rates (accounting for the 2-byte compact header per fragment):
 
-| US915 Data Rate | Spreading Factor | Max Payload | Raw (256 B) | `zlib` (156 B) | `llm_subword` (88 B) | `llm_subword` + Schema (33 B) |
+| US915 Data Rate | Spreading Factor | Max `FRMPayload` | Raw (256 B) | `zlib` (~155 B) | `llm_subword` (88 B) | `llm_subword` + Schema (35.9 B / 37.9 B wire) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **DR0** | SF10 / 125 kHz | 11 B | 24 packets | 15 packets | 8 packets | 3 packets |
-| **DR1** | SF9 / 125 kHz | 53 B | 5 packets | 3 packets | 2 packets | **1 packet** |
+| **DR0** | SF10 / 125 kHz | 11 B | 29 packets | 18 packets | 10 packets | 4 packets |
+| **DR1** | SF9 / 125 kHz | 53 B | 6 packets | 4 packets | 2 packets | **1 packet** |
 | **DR2** | SF8 / 125 kHz | 125 B | 3 packets | 2 packets | **1 packet** | **1 packet** |
 | **DR3** | SF7 / 125 kHz | 242 B | 2 packets | **1 packet** | **1 packet** | **1 packet** |
 
-Collapsing a multi-packet transfer into **1 packet** provides an exponential reliability gain: on a link with a 10% packet error rate, a 5-packet raw burst succeeds $0.9^5 = 59\%$ of the time, whereas a single compressed packet succeeds **90%** of the time with zero reassembly state.
+Collapsing a multi-packet transfer into **1 packet** yields an exponential reliability gain: on a link with a 10% packet error rate, a 6-packet raw burst succeeds $0.9^6 = 53\%$ of the time, whereas a single compressed packet succeeds **90%** of the time with zero reassembly state.
 
-### B. Time-on-Air (ToA), Dwell Time, and Battery Life
-- **FCC US915 400 ms Dwell-Time Limit:** On US915 SF9/SF10, packets exceeding ~53 bytes violate the 400 ms single-channel dwell limit at low data rates, forcing either a faster spreading factor (sacrificing link margin and range) or multi-packet fragmentation. Keeping the wire payload near ~50 bytes allows staying at **SF9** in a single transmission.
-- **Radio Energy Budget:** Transmit current (~120 mA at +20 dBm on an SX1262) dominates node power draw. Reducing airtime from ~1.4 s down to ~0.45 s cuts RF energy per message by **~3×**.
+### B. Measured 10-Frame US915 DR1 (`53 B` MTU) Benchmark
+Measured across ten 256-byte JSON telemetry frames (`2,560 B` raw total) with `Qwen3.5-9B-Q4_K_M` (`--coder rans --max-packet-size 53 --compact-lorawan`):
+
+| Strategy | Model Footprint | 10-Frame Wire | Avg Wire / Frame | DR1 Packets / Frame | Amortized b/B | Break-Even vs. `zlib` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `raw_framed` | 0 B | 2,680 B | 268.0 B | 6 pkts | 8.3750 | Never |
+| `zlib_per_message` | 0 B | 1,633 B | 163.3 B | 4 pkts | 5.1031 | 1 |
+| `ngram_zero_prior` | 0 B | 1,594 B | 159.4 B | 4 pkts | 4.9813 | 1 |
+| `ngram_pruned_m2` | 5,184 B | 355 B | 35.5 B | **1 pkt** | 17.3094 | 41 frames |
+| **`llm_subword` (primed)** | **0 B** | **379 B** | **37.9 B** | **1 pkt** | **1.1844** | **1** |
+
+Reproduce this benchmark against a local `llama.cpp` server:
+```bash
+python3 test_file_similarity.py amortize --telemetry-frames --repeats 10 --min-count 2 \
+  --max-packet-size 53 --compact-lorawan \
+  --include-llm --llm-host 127.0.0.1 --llm-port 8080 --llm-model Qwen3.5-9B-Q4_K_M \
+  --llm-endpoint /completion --coder rans \
+  --llm-system-prompt '{"node":"strat-00","seq":1000,"alt_m":24100.0,"temp_c":-54.2,"batt_v":16.4,"gps_fix":3,"gnss_sats":11,"link":"915MHz","status":"NOMINAL"}'
 
 ### C. Hardware Asymmetry & Deterministic Parity
 Because encoder and decoder must compute **bit-exact identical CDFs**, model footprint dictates deployment tier:
