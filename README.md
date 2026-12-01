@@ -1,68 +1,95 @@
-langent
-=======
+# Langent
 
-Wireless language out of entropy
-
-Langent is intended to use a shared entropy source, either generated from an RNG shared on a network device or a wireless broadband receiver to seed a mapping function or hash function that will encode data transmission packets based on the environmental entropy.
-
-For example, if Alice wants to transmit a file to Bob, and both Alice and Bob share a source of entropy, then Alice can create a dictionary of hashed values where the data can overlap in the random data from the source of entropy, and as long as the encoding scheme is shorter than the compressed data in the shared entropy, then Alice can share the encoding and location of the transmission to Bob, and Bob, who has a perfect copy of the shared entropy can decode Alice's file.
-
-Another version uses a neural net, to learn an arbitrary encoding stream that can map on top (xor) of the random noise that represents the data being sent across.
-
-the hypothesis I wish to prove or disprove is that, this is a viable transmission strategy and that I can trade time for space encoding.
-
+**Wireless language out of entropy — trading compute time for transmission bandwidth.**
 
 ---
 
-No, this is not a viable transmission strategy because it relies on solving a problem that is even harder than the one it's trying to address. The core concept you've described is a variation of a cryptographic primitive known as a **One-Time Pad (OTP)**, and it suffers from the same well-understood and fatal flaw for practical use: **the key distribution problem**.
+## Overview
 
-Your hypothesis is ultimately disproven by the practical and theoretical impossibilities of implementing the required shared entropy source.
+**Langent** explores a fundamental question in communication systems: *Can two nodes—Alice and Bob—trade local compute time for extreme bandwidth compression by sharing an algorithmic source of state rather than transmitting redundant data across the wire?*
 
-***
+Originally conceived as a way to map files onto a shared stream of environmental wireless entropy, the project has evolved through theoretical critique and information-theoretic refinement into a **predictive coding protocol** powered by shared deterministic models and finite-precision entropy coding.
 
-### The "Perfect Copy" Problem
+---
 
-The entire system hinges on Alice and Bob having a **perfectly identical and synchronized stream of entropy**. This is the first and most significant point of failure.
+## 1. The Original Concept & Hypothesis
 
-* **Environmental Noise:** Using a "wireless broadband receiver" to capture environmental entropy at two different locations (Alice's and Bob's) will **never** produce identical data streams. Even receivers placed side-by-side will generate different data due to microscopic differences in their electronics, thermal noise, and quantum effects. The signals they receive will also differ due to their unique positions in space. Their entropy sources will diverge almost instantly.
-* **Shared RNG:** Using a "shared RNG" means you must first transmit the entropy stream from the generator to both Alice and Bob. This transmission must be perfectly secure and error-free. If you already have a channel capable of securely transmitting this massive amount of random data (the pad), you could just use that channel to send your file directly. You've simply moved the problem, not solved it.
+### Initial Premise
+If Alice and Bob both have access to a shared, synchronized source of entropy $E$ (such as a shared network RNG or environmental RF noise captured via a wireless broadband receiver), Alice could theoretically avoid sending raw file payloads:
 
-***
+1. **Dictionary / Hash Mapping:** Alice searches the shared entropy stream $E$ for overlapping chunks of her file $F$ and transmits only compact location pointers and encoding metadata to Bob.
+2. **Neural Net / XOR Stream:** Alice uses a neural network to learn an encoding stream that maps onto the shared noise via bitwise $\oplus$ (XOR) operations, allowing Bob to recover the message using his identical copy of $E$.
 
-### Analysis of Proposed Methods
+### Core Hypothesis
+> *This is a viable transmission strategy that allows a sender and receiver to systematically trade local compute time for transmission space (bandwidth).*
 
-Let's assume you magically solved the shared entropy problem. The two methods you proposed still face critical issues.
+---
 
-#### 1. The Hashing/Mapping Method
+## 2. Theoretical Critique & Why Raw Entropy Fails
 
-This method is a form of compression that uses the shared entropy stream `E` as an external dictionary. The goal is to represent the file `F` as a series of pointers to locations in `E`.
+Testing this hypothesis against Shannon's source coding theorem and physical layer constraints exposes three fundamental bottlenecks in the original design:
 
-* **Probability is Against You:** A truly random data stream is, by definition, devoid of predictable patterns. The probability of finding a specific, meaningful chunk of your file (e.g., the 16 bytes representing the phrase "Project Proposal") within a random stream is astronomically low.
-* **The Scale Is Impractical:** To have a reasonable chance of finding all the necessary chunks to reconstruct even a small file, the shared entropy stream `E` would need to be trillions of times larger than the file itself.
-* **The Encoding Is Inefficient:** Even if you found matches, the encoding would not save space. To specify a location in a multi-terabyte entropy stream, each pointer would need to be several bytes long. For short data matches, the pointer would be larger than the data it represents. For example, finding an 8-byte chunk of data might require a 10-byte pointer, resulting in **negative compression**.
+### A. The "Perfect Copy" & Synchronization Problem
+* **Physical RF Noise:** Two wireless receivers—even placed side-by-side—will never capture bit-identical environmental noise due to thermal noise, microscopic hardware tolerances, spatial phase differences, and quantum effects. Their streams diverge immediately.
+* **Shared True RNG:** Securely distributing a truly random stream $E$ from a central RNG to both Alice and Bob requires a channel already capable of delivering an error-free payload equal in size to the message itself (the classic **One-Time Pad** key distribution problem).
 
-#### 2. The Neural Net / XOR Method
+### B. The Information-Theoretic Limit of Uniform Noise
+* **Incompressibility:** Truly random data has maximum Shannon entropy ($H = 1\text{ bit/bit}$) and contains zero predictable structure.
+* **Negative Compression:** Searching a uniform random stream for a specific $N$-bit sequence requires an expected search space of $\mathcal{O}(2^N)$. Specifying an address inside a multi-terabyte entropy stream requires pointers larger than the matched data chunks themselves, yielding net expansion rather than compression.
 
-This is functionally identical to a **One-Time Pad (OTP)**. The message `M` is XORed with a segment of the shared entropy `E` to produce ciphertext `C`.
+### C. The XOR / One-Time Pad Equivalence
+* Computing $C = M \oplus E_{\text{segment}}$ provides information-theoretic secrecy, not compression. Because $E$ cannot be compressed or predicted, the pre-shared pad must be at least as large as the total data transmitted, offering a $1:1$ size ratio with no bandwidth savings.
 
-$$C = M \oplus E_{\text{segment}}$$
+---
 
-Bob, who has the same `E`, can easily decrypt it:
+## 3. The Practical Pivot: Shared Models & Predictive Coding
 
-$$M = C \oplus E_{\text{segment}}$$
+The core intuition behind Langent—**trading compute time for bandwidth**—*is* physically and mathematically viable when we invert what Alice and Bob share:
 
-* **Security:** This method is, in fact, **perfectly secure** if the entropy stream is truly random, secret, and never reused.
-* **The Catch (Key Distribution):** The fatal flaw of the OTP is that the secret key (the "pad," or your entropy stream `E`) must be **at least as long as the message** and must be securely distributed to the recipient beforehand. As mentioned earlier, if you can securely deliver a 1 GB secret key, you can securely deliver a 1 GB file. The OTP does not solve the problem of secure transmission; it *relies* on it.
+> **Instead of sharing incompressible random noise and hunting for accidental matches, Alice and Bob share a deterministic predictive model (or synchronized PRNG seed + online learner) and transmit only the residual surprise.**
 
-The neural network adds complexity without benefit. Its role would be to select or manipulate parts of the entropy stream, but this doesn't change the fundamental need to pre-share that stream.
+This reframes Langent around modern neural compression (inspired by Shannon's guessing game, arithmetic coding, and Asymmetric Numeral Systems):
 
-***
+| Dimension | Original Premise (Raw Entropy) | Practical Architecture (Predictive Coding) |
+| :--- | :--- | :--- |
+| **Shared State** | Environmental RF noise or true RNG stream. | Synchronized neural predictor / deterministic PRNG seed. |
+| **Target Data** | Arbitrary bytes indexed via hash collisions. | Structured data (code, text, telemetry, protocol packets). |
+| **Coding Mechanism** | Dictionary offset pointers or raw $\oplus$ stream. | **Renormalized Arithmetic Coding** or **rANS** over $[0, 1]$. |
+| **Transmitted Payload** | Memory offsets or full-width ciphertext. | Only the precision bits needed to resolve prediction error ($-\log_2 P_{\text{model}}$). |
+| **Wireless Resilience** | Single bit mismatch corrupts stream alignment. | Content-defined chunks (`cdc.py`) + framing + FEC. |
 
-### Hypothesis: Trading Time for Space
+### How the Revised Protocol Works
 
-You proposed trading "time for space encoding."
+1. **Synchronized Initialization:** Alice and Bob initialize identical instances of a compact, quantized predictive model (using pre-shared weights or a shared deterministic PRNG seed) using fixed-point integer arithmetic so hardware rounding never causes state drift.
+2. **Probability Interval Mapping:** For each symbol or token, both models output an identical probability distribution over the unit interval $[0, 1]$.
+3. **Finite-Precision Entropy Coding:** Instead of raw XOR or infinite-precision floats, the encoder uses **renormalized arithmetic coding** or **range Asymmetric Numeral Systems (rANS)** to emit only the minimum bits required to pinpoint the true symbol inside the model's predicted distribution.
+4. **Deterministic Online Adaptation (Optional):** After encoding/decoding each token, both Alice and Bob execute an identical deterministic weight update step, allowing the shared model to adapt to domain-specific streams mid-transmission without sending model updates over the air.
+5. **Chunk Framing (`cdc.py`):** Content-defined chunking segments payloads into independent blocks with explicit length/EOF headers and error correction, preventing wireless packet loss from desynchronizing the entire session.
 
-* For the **Hashing Method**, you are indeed trading time (an impossibly long search) and pre-shared space (an impossibly large entropy pool) for transmission space. However, the trade is so poor that it's not feasible. You gain no benefit.
-* For the **OTP/XOR Method**, the "time" cost is not in encoding (XOR is extremely fast), but in the **upfront time and effort** to generate and securely deliver the massive entropy pad. The "space" cost is the storage required for this pad, which must equal the total size of all messages you ever intend to send.
+---
 
-In conclusion, the Langent hypothesis is disproven. It is not a viable transmission strategy because it cannot overcome the physical impossibility of creating a shared entropy source and re-creates the key distribution problem inherent in One-Time Pads. 💡
+## 4. Repository Structure
+
+* `protocol.py` — Core framing, interval/rANS coding, and encoder-decoder state synchronization.
+* `cdc.py` — Content-defined chunking for independent block framing and packet-loss isolation.
+* `xor_stream.py` — Baseline residual/XOR stream primitives and experimental bitwise comparison utilities.
+* `simulation.py` — End-to-end simulation harness measuring bits-per-byte compression, compute latency, and total system footprint (compressed payload + model size).
+* `test_file_similarity.py` / `test file similarity2.py` — Experiments measuring structural overlap and delta predictability across files.
+* `tests/` — Unit and integration test suite (`test_cdc.py`, `test_protocol.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
+
+---
+
+## 5. Evaluation Metrics
+
+To rigorously test the revised **time-for-bandwidth** hypothesis, benchmarks in `simulation.py` track:
+
+1. **Effective Bits Per Byte (BPB):** Compressed payload size relative to raw input size on structured corpora.
+2. **Total System Cost (Hutter Metric):** $\text{Size}(\text{Compressed Payload}) + \text{Size}(\text{Decoder + Model Weights})$ to ensure model overhead does not outweigh transmission savings.
+3. **Compute-to-Bandwidth Ratio:** CPU/GPU cycles spent per kilobyte saved over constrained wireless links.
+4. **State Determinism:** Zero bit-drift verification across separate encoder and decoder processes over multi-megabyte streams.
+
+---
+
+## License
+
+See [LICENSE](LICENSE) for details.
