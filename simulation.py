@@ -579,6 +579,8 @@ def run_predictive_simulation(
     drop_rate: float = 0.0,
     corruption_rate: float = 0.0,
     seed: Optional[int] = None,
+    coder: str = CODER_ARITHMETIC,
+    is_token_stream: bool = False,
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Executes an end-to-end predictive arithmetic coding transmission between Alice and Bob.
@@ -600,14 +602,18 @@ def run_predictive_simulation(
             payload,
             model=enc_model,
             context_cache=context_cache,
+            coder=coder,
+            is_token_stream=is_token_stream,
         )
     else:
         packets = fragment_payload(
             payload,
             max_payload_per_packet=DEFAULT_MAX_PACKET_SIZE,
+            is_token_stream=is_token_stream,
             use_arithmetic_coding=True,
             model=enc_model,
             reset_model_per_packet=True,
+            coder=coder,
         )
         cdc_stats = {"total_chunks": len(packets), "cache_hits": 0, "encoded_chunks": len(packets)}
 
