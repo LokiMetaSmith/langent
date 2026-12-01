@@ -301,20 +301,39 @@ def test_compact_lorawan_packet_drop_prevents_partial_corrupt_decode():
     assert sim["recovered_payload_bytes"] == 0
     
 def test_compact_lorawan_with_fec_repairs_corruption_at_53b_mtu():
+    from fec import fec_encode_frame
     from protocol import (
         CODER_RANS,
         AdaptiveByteModel,
+        fragment_payload,
         simulate_packet_transfer,
     )
 
-    payload = (
-        b'{"node":"strat-00","seq":1000,"alt_m":24100.0,"temp_c":-54.2,'
-        b'"batt_v":16.4,"gps_fix":3,"gnss_sats":11,"link":"915MHz","status":"NOMINAL"}\n'
-    ) * 2
+    # Large enough with unique sequence numbers so the rANS stream spans multiple
+    # fragments under the 53-byte DR1 MTU (2 B compact header + 47 B payload + 4 B RS parity).
+    payload = b"".join(
+        f'{{"node":"strat-{i % 4:02d}","seq":{1000 + i},"alt_m":{24100.0 + i * 3.5:.1f},'
+        f'"temp_c":{-54.2 + (i % 7) * 0.3:.1f},"batt_v":16.4,"status":"NOMINAL"}}\n'.encode("utf-8")
+        for i in range(6)
+    )
 
-    # With fec_nsym=4, Reed-Solomon corrects up to 2 corrupted bytes per 255-byte block.
-    # LossyWirelessChannel flips 1 byte per corrupted packet, so 100% single-byte packet
-    # corruption (corruption_rate=1.0, drop_rate=0.0) should be completely repaired.
+    # 1. Verify every post-FEC wire frame stays <= 53 bytes across multi-fragment output
+    packets = fragment_payload(
+        payload,
+        max_payload_per_packet=53,
+        use_arithmetic_coding=True,
+        model=AdaptiveByteModel(),
+        coder=CODER_RANS,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+        fec_nsym=4,
+    )
+    assert len(packets) > 1
+
+    post_fec_frames = [fec_encode_frame(pkt.serialize(compact=True), 4) for pkt in packets]
+    assert all(len(frame) <= 53 for frame in post_fec_frames)
+
+    # 2. Verify end-to-end channel simulation repairs 100% single-byte packet corruption
     sim = simulate_packet_transfer(
         payload,
         drop_rate=0.0,
@@ -330,7 +349,7 @@ def test_compact_lorawan_with_fec_repairs_corruption_at_53b_mtu():
         compress_before_fragment=True,
     )
 
-    assert sim["total_packets"] >= 1
+    assert sim["total_packets"] == len(packets)
     assert sim["packets_corrupted"] == sim["total_packets"]
     assert sim["fec_parity_bytes"] == 4 * sim["total_packets"]
     assert sim["fec_corrected_bytes"] == sim["packets_corrupted"]
