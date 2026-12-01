@@ -1213,20 +1213,29 @@ def decode_erasure_burst(
     Reconstruct the exact `original_stream_len` compressed bitstream from any
     `>= K` surviving data and/or parity shards.
     """
-    shard_pool: Dict[int, bytes] = dict(data_shards_by_idx)
-    expected_shard_len: Optional[int] = (
-        next(iter(shard_pool.values())) if shard_pool else None
-    )
-    expected_len = len(expected_shard_len) if expected_shard_len is not None else None
+    parsed_parity: List[Tuple[int, bytes]] = []
+    lengths: List[int] = [len(b) for b in data_shards_by_idx.values() if b]
 
     for _seq, raw_parity in parity_frames:
         if len(raw_parity) < ERASURE_PARITY_HEADER.size:
             continue
         shard_idx, _orig_len = ERASURE_PARITY_HEADER.unpack_from(raw_parity, 0)
         shard_bytes = raw_parity[ERASURE_PARITY_HEADER.size :]
-        if expected_len is None:
-            expected_len = len(shard_bytes)
-        if len(shard_bytes) == expected_len and shard_idx not in shard_pool:
+        parsed_parity.append((shard_idx, shard_bytes))
+        if shard_bytes:
+            lengths.append(len(shard_bytes))
+
+    if not lengths:
+        raise ValueError("No valid shards available for erasure decoding")
+
+    target_shard_len = max(lengths)
+    shard_pool: Dict[int, bytes] = {
+        idx: (shard.ljust(target_shard_len, b"\x00") if len(shard) < target_shard_len else shard)
+        for idx, shard in data_shards_by_idx.items()
+    }
+
+    for shard_idx, shard_bytes in parsed_parity:
+        if len(shard_bytes) == target_shard_len and shard_idx not in shard_pool:
             shard_pool[shard_idx] = shard_bytes
 
     reconstructed = erasure_decode_shards(shard_pool, k=k)
@@ -1388,7 +1397,7 @@ def simulate_packet_transfer(
                     is_arithmetic_coded=first.is_arithmetic_coded,
                     is_token_stream=first.is_token_stream,
                     is_rans=first.is_rans,
-                    state_reset=first.state_reset,
+                    state_reset=packets[0].state_reset,
                     model=dec_model,
                 )
                 recovered_chunks.append(decoded_all)
