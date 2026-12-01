@@ -11,8 +11,164 @@ corruptions are therefore repaired *before* CRC32 validation instead of forcing 
 whole packet to be dropped.
 """
 
-from typing import List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
+# Standard GF(2^8) primitive polynomial: x^8 + x^4 + x^3 + x^2 + 1 (0x11D)
+_GF_PRIM = 0x11D
+_GF_EXP = [0] * 512
+_GF_LOG = [0] * 256
+
+def _init_gf_tables() -> None:
+    x = 1
+    for i in range(255):
+        _GF_EXP[i] = x
+        _GF_LOG[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= _GF_PRIM
+    for i in range(255, 512):
+        _GF_EXP[i] = _GF_EXP[i - 255]
+
+_init_gf_tables()
+
+
+def _gf_mul(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _gf_inv(a: int) -> int:
+    if a == 0:
+        raise ZeroDivisionError("Cannot invert 0 in GF(2^8)")
+    return _GF_EXP[255 - _GF_LOG[a]]
+
+
+def _cauchy_row(k: int, parity_idx: int) -> List[int]:
+    """Row `parity_idx` (0..M-1) of the M x K Cauchy parity matrix."""
+    x_i = k + parity_idx
+    return [_gf_inv(x_i ^ j) for j in range(k)]
+
+
+def _invert_gf_matrix(matrix: List[List[int]]) -> List[List[int]]:
+    """Gauss-Jordan inversion of a K x K matrix over GF(2^8)."""
+    k = len(matrix)
+    aug = [row[:] + [1 if i == j else 0 for j in range(k)] for i, row in enumerate(matrix)]
+
+    for col in range(k):
+        # Find non-zero pivot
+        pivot = None
+        for r in range(col, k):
+            if aug[r][col] != 0:
+                pivot = r
+                break
+        if pivot is None:
+            raise ValueError("Singular matrix in GF(2^8) erasure decode")
+        if pivot != col:
+            aug[col], aug[pivot] = aug[pivot], aug[col]
+
+        # Normalize pivot row
+        inv_p = _gf_inv(aug[col][col])
+        if inv_p != 1:
+            aug[col] = [_gf_mul(v, inv_p) for v in aug[col]]
+
+        # Eliminate all other rows
+        for r in range(k):
+            if r != col and aug[r][col] != 0:
+                factor = aug[r][col]
+                aug[r] = [aug[r][c] ^ _gf_mul(factor, aug[col][c]) for c in range(2 * k)]
+
+    return [row[k:] for row in aug]
+
+
+def erasure_encode_shards(data_shards: Sequence[bytes], parity_count: int) -> List[bytes]:
+    """
+    Systematic K-of-(K+M) erasure encoder over GF(2^8).
+    Returns K original data shards followed by M parity shards.
+    """
+    k = len(data_shards)
+    if k == 0:
+        raise ValueError("data_shards must be non-empty")
+    if parity_count < 0 or k + parity_count > 256:
+        raise ValueError(f"Invalid K={k}, M={parity_count} (must satisfy K+M <= 256)")
+
+    shard_len = len(data_shards[0])
+    if any(len(s) != shard_len for s in data_shards):
+        raise ValueError("All data shards must have identical byte length")
+
+    if parity_count == 0:
+        return list(data_shards)
+
+    out = list(data_shards)
+    for p in range(parity_count):
+        coeffs = _cauchy_row(k, p)
+        parity = bytearray(shard_len)
+        for j, c in enumerate(coeffs):
+            shard = data_shards[j]
+            if c == 1:
+                for b in range(shard_len):
+                    parity[b] ^= shard[b]
+            else:
+                log_c = _GF_LOG[c]
+                for b in range(shard_len):
+                    val = shard[b]
+                    if val:
+                        parity[b] ^= _GF_EXP[log_c + _GF_LOG[val]]
+        out.append(bytes(parity))
+    return out
+
+
+def erasure_decode_shards(received: Dict[int, bytes], k: int) -> List[bytes]:
+    """
+    Reconstruct all K original data shards from any >= K surviving shards.
+    `received` maps shard_index (0..K+M-1) -> shard_bytes.
+    """
+    if len(received) < k:
+        raise ValueError(f"Insufficient shards: got {len(received)}, need {k}")
+
+    # Fast path: all K systematic data shards are present
+    if all(i in received for i in range(k)):
+        return [received[i] for i in range(k)]
+
+    # Pick K surviving shards (preferring systematic data shards)
+    indices = sorted(received.keys())[:k]
+    shard_len = len(received[indices[0]])
+    if any(len(received[idx]) != shard_len for idx in indices):
+        raise ValueError("All received shards must have identical byte length")
+
+    # Build K x K submatrix G_S from the surviving rows of G = [I_K; C]
+    submatrix: List[List[int]] = []
+    for idx in indices:
+        if idx < k:
+            submatrix.append([1 if j == idx else 0 for j in range(k)])
+        else:
+            submatrix.append(_cauchy_row(k, idx - k))
+
+    inv_g = _invert_gf_matrix(submatrix)
+    selected_shards = [received[idx] for idx in indices]
+
+    recovered: List[bytes] = []
+    for row_idx in range(k):
+        if row_idx in received:
+            recovered.append(received[row_idx])
+            continue
+        coeffs = inv_g[row_idx]
+        shard = bytearray(shard_len)
+        for j, c in enumerate(coeffs):
+            if c == 0:
+                continue
+            src = selected_shards[j]
+            if c == 1:
+                for b in range(shard_len):
+                    shard[b] ^= src[b]
+            else:
+                log_c = _GF_LOG[c]
+                for b in range(shard_len):
+                    val = src[b]
+                    if val:
+                        shard[b] ^= _GF_EXP[log_c + _GF_LOG[val]]
+        recovered.append(bytes(shard))
+    return recovered
 PRIM_POLY = 0x11D
 FIELD_SIZE = 256
 MAX_CODEWORD = 255
