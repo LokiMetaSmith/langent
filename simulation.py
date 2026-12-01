@@ -5,8 +5,9 @@ Provides side-by-side empirical evaluation of:
   1. Legacy Entropy-Pointer Encoding: Alice and Bob share a uniform PRNG/noise pool
      and attempt offset/length dictionary matching (demonstrating negative compression).
   2. Predictive Arithmetic Coding (CDC + 32-bit Integer Arithmetic Coder): Alice and
-     Bob share a deterministic predictive model (with optional on-the-fly online
-     adaptation) and transmit only residual surprise bits over a framed wireless link.
+     Bob share a deterministic predictive model (with optional base-prior pre-warming
+     and on-the-fly online adaptation) and transmit only residual surprise bits over
+     a framed wireless link.
 """
 
 import os
@@ -17,14 +18,16 @@ from typing import BinaryIO, Dict, List, Optional, Tuple, Union
 
 from cdc import SharedContextCache, encode_cdc_packets
 from protocol import (
-    AdaptiveByteModel,
+    BasePredictiveModel,
+    DEFAULT_MAX_PACKET_SIZE,
+    DEFAULT_MAX_TOTAL,
+    DEFAULT_STEP_WEIGHT,
+    DEFAULT_VOCAB_SIZE,
     LossyWirelessChannel,
-    MAX_FREQ,
     Packet,
     PredictiveModel,
     decode_packet_payload,
     fragment_payload,
-    reassemble_packets,
 )
 
 
@@ -264,7 +267,8 @@ def run_simulation(
     pointer_covered_bytes = sum(t.length for t in pointer_tokens)
     literal_covered_bytes = sum(len(t.literal_bytes) for t in literal_tokens)
 
-    compression_ratio = wire_size / raw_size if raw_size > 0 else 1.0
+    compression_ratio == wire_size / raw_size if raw_size > 0 else 1.0
+    compression_ratio =
 
     return {
         "verified": is_verified,
@@ -290,7 +294,6 @@ class OnlineContextModel:
     """
     Deterministic Order-1 Markov byte predictor with Laplace smoothing and
     online adaptation (zero pre-shared weights required).
-
     Demonstrates the video's on-the-fly adaptation principle: both sender and
     receiver start from an identical uniform prior and update transition counts
     deterministically after every symbol.
@@ -359,7 +362,6 @@ def run_predictive_simulation(
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Executes an end-to-end predictive arithmetic coding transmission between Alice and Bob.
-
     Measures:
       - `bits_per_input_byte`: Compressed payload efficiency (< 8.0 indicates net gain).
       - `compression_ratio`: Compressed payload bytes / raw bytes.
