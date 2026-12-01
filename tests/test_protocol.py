@@ -299,4 +299,42 @@ def test_compact_lorawan_packet_drop_prevents_partial_corrupt_decode():
     assert sim["packets_dropped"] > 0
     assert sim["reconstructed_successfully"] is False
     assert sim["recovered_payload_bytes"] == 0
+    
+def test_compact_lorawan_with_fec_repairs_corruption_at_53b_mtu():
+    from protocol import (
+        CODER_RANS,
+        AdaptiveByteModel,
+        simulate_packet_transfer,
+    )
 
+    payload = (
+        b'{"node":"strat-00","seq":1000,"alt_m":24100.0,"temp_c":-54.2,'
+        b'"batt_v":16.4,"gps_fix":3,"gnss_sats":11,"link":"915MHz","status":"NOMINAL"}\n'
+    ) * 2
+
+    # With fec_nsym=4, Reed-Solomon corrects up to 2 corrupted bytes per 255-byte block.
+    # LossyWirelessChannel flips 1 byte per corrupted packet, so 100% single-byte packet
+    # corruption (corruption_rate=1.0, drop_rate=0.0) should be completely repaired.
+    sim = simulate_packet_transfer(
+        payload,
+        drop_rate=0.0,
+        corruption_rate=1.0,
+        max_packet_size=53,
+        use_arithmetic_coding=True,
+        encoder_model=AdaptiveByteModel(),
+        decoder_model=AdaptiveByteModel(),
+        seed=42,
+        coder=CODER_RANS,
+        fec_nsym=4,
+        compact_lorawan=True,
+        compress_before_fragment=True,
+    )
+
+    assert sim["total_packets"] >= 1
+    assert sim["packets_corrupted"] == sim["total_packets"]
+    assert sim["fec_parity_bytes"] == 4 * sim["total_packets"]
+    assert sim["fec_corrected_bytes"] == sim["packets_corrupted"]
+    assert sim["fec_unrecoverable"] == 0
+    assert sim["crc_errors_detected"] == 0
+    assert sim["reconstructed_successfully"] is True
+    assert sim["recovered_payload_bytes"] == len(payload)
