@@ -41,15 +41,21 @@ def _counts_to_freqs(
     Convert sparse next-byte counts into integer frequencies summing to `total_scale`
     via `protocol.quantize_cdf` so C99 tables match Python CDF boundaries.
     """
-    raw_weights = [float(counts.get(sym, 0)) for sym in range(alphabet_size)]
-    total_w = sum(raw_weights)
-    if total_w <= 0.0:
-        probs = [1.0 / alphabet_size] * alphabet_size
+    prob_bits = max(1, (total_scale - 1).bit_length())
+    raw_weights = [max(0, int(counts.get(sym, 0))) for sym in range(alphabet_size)]
+    if sum(raw_weights) <= 0:
+        weights = [1] * alphabet_size
     else:
-        probs = [w / total_w for w in raw_weights]
+        weights = [w if w > 0 else 0 for w in raw_weights]
 
-    cdf = quantize_cdf(probs, total=total_scale)
-    return [cdf[i + 1] - cdf[i] for i in range(alphabet_size)]
+    raw_cdf = [0] * (alphabet_size + 1)
+    running = 0
+    for i, w in enumerate(weights):
+        running += w
+        raw_cdf[i + 1] = running
+
+    q_cdf = quantize_cdf(raw_cdf, prob_bits=prob_bits)
+    return [q_cdf[i + 1] - q_cdf[i] for i in range(alphabet_size)]
 
 
 def compile_ngram_c99(
