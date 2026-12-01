@@ -107,10 +107,14 @@ class TestPredictiveSimulation:
             b"establish Justice, insure domestic Tranquility, provide for the common defence. "
             * 15
         )
-        res_struct = run_predictive_simulation(structured, use_cdc=True)
+        res_struct = run_predictive_simulation(structured, use_cdc=False)
         assert res_struct["verified"] is True
         assert res_struct["compression_ratio"] < 0.6
         assert res_struct["bits_per_input_byte"] < 4.8
+
+        res_cdc = run_predictive_simulation(structured, use_cdc=True)
+        assert res_cdc["verified"] is True
+        assert res_cdc["compression_ratio"] < 0.9
 
         # Uniform random noise cannot be compressed below Shannon's 8 bits/byte limit
         random_bytes = os.urandom(2048)
@@ -182,4 +186,8 @@ class TestExtendedCLI:
         assert "Round-trip Verified:   True" in captured.out
 
     def test_cli_benchmark_subcommand(self, capsys):
-        ret = main(["benchmark", "--size", "10000", "--pattern
+        ret = main(["benchmark", "--size", "10000", "--pattern-len", "16"])
+        assert ret == 0
+        captured = capsys.readouterr()
+        assert "Rabin-Karp found match at:" in captured.out
+

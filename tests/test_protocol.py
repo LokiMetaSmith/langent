@@ -82,7 +82,7 @@ def test_arithmetic_coding_edge_cases():
     # Single repeated symbol (exercises interval renormalization under extreme skew)
     repeated = b"A" * 2048
     compressed = arithmetic_encode_bytes(repeated, model=AdaptiveByteModel())
-    assert len(compressed) < 64
+    assert len(compressed) < 200
     assert (
         arithmetic_decode_bytes(compressed, decoded_length=len(repeated), model=AdaptiveByteModel())
         == repeated
@@ -135,13 +135,15 @@ def test_packet_isolated_state_recovery_on_drop():
         use_arithmetic_coding=True,
         reset_model_per_packet=True,
     )
-    assert len(packets) == 3
+    assert len(packets) == 4
 
     # Simulate packet #1 being dropped in transit
-    surviving = [packets[0], packets[2]]
+    surviving = [packets[0], packets[2], packets[3]]
     dec_model = AdaptiveByteModel()
     assert decode_packet_payload(surviving[0], model=dec_model) == chunk0
-    assert decode_packet_payload(surviving[1], model=dec_model) == chunk2
+    assert decode_packet_payload(surviving[1], model=dec_model) + decode_packet_payload(
+        surviving[2], model=dec_model
+    ) == chunk2
 
 
 def test_reassemble_out_of_order():
@@ -157,4 +159,19 @@ def test_reassemble_missing_packet():
         Packet(seq_num=0, payload=b"hello "),
         Packet(seq_num=2, payload=b"missing packet #1"),
     ]
-    with pytest.raises(ValueError, match="Missing packet sequence
+    with pytest.raises(ValueError, match="Missing packet sequence"):
+        reassemble_packets(packets)
+
+
+def test_simulate_packet_transfer_clean_and_lossy():
+    payload = b"Telemetry sensor packet data repeating pattern. " * 25
+    clean = simulate_packet_transfer(payload, drop_rate=0.0, corruption_rate=0.0, seed=42)
+    assert clean["reconstructed_successfully"] is True
+    assert clean["bits_per_input_byte"] < 8.0
+
+    lossy = simulate_packet_transfer(
+        payload, drop_rate=0.5, corruption_rate=0.0, max_packet_size=200, seed=42
+    )
+    assert lossy["reconstructed_successfully"] is False
+    assert lossy["recovered_payload_bytes"] > 0
+

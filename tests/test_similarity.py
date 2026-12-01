@@ -108,4 +108,12 @@ class TestCLI:
         assert "Found 1 match(es): [17]" in captured.out
 
     def test_cli_rabin_pattern_file(self, tmp_path, capsys):
-        cap = tmp_path / "capture.
+        cap = tmp_path / "capture.bin"
+        cap.write_bytes(b"prefix_secret_pattern_suffix")
+        pat = tmp_path / "pattern.bin"
+        pat.write_bytes(b"secret_pattern")
+        ret = main(["rabin", "-c", str(cap), "-f", str(pat)])
+        assert ret == 0
+        captured = capsys.readouterr()
+        assert "Found 1 match(es): [7]" in captured.out
+

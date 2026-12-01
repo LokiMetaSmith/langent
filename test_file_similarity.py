@@ -392,3 +392,272 @@ def build_parser() -> argparse.ArgumentParser:
 
     # channel subcommand
     channel_parser = subparsers.add_parser(
+        "channel",
+        help="Simulate packet framing and lossy wireless channel transmission.",
+    )
+    channel_parser.add_argument(
+        "--target", "-t", required=True, help="Payload file to packetize and transmit"
+    )
+    channel_parser.add_argument(
+        "--drop-rate", type=float, default=0.0, help="Packet drop probability (default: 0.0)"
+    )
+    channel_parser.add_argument(
+        "--corruption-rate",
+        type=float,
+        default=0.0,
+        help="Packet corruption probability (default: 0.0)",
+    )
+    channel_parser.add_argument(
+        "--max-packet-size",
+        type=int,
+        default=1400,
+        help="Maximum raw payload bytes per packet (default: 1400)",
+    )
+    channel_parser.add_argument(
+        "--no-arithmetic",
+        action="store_true",
+        help="Send raw uncoded bytes instead of arithmetic-coded packets",
+    )
+    channel_parser.add_argument(
+        "--seed", type=int, default=42, help="PRNG seed for channel simulation (default: 42)"
+    )
+
+    # cdc subcommand
+    cdc_parser = subparsers.add_parser(
+        "cdc",
+        help="Run Content-Defined Chunking (CDC) and SharedContextCache analysis.",
+    )
+    cdc_parser.add_argument(
+        "--target", "-t", required=True, help="Target file to chunk"
+    )
+    cdc_group = cdc_parser.add_mutually_exclusive_group(required=False)
+    cdc_group.add_argument(
+        "--entropy-file", "-e", help="Reference file to compare chunk digest overlap"
+    )
+    cdc_group.add_argument(
+        "--cache-file",
+        "-c",
+        help="Reference file to pre-populate SharedContextCache for predictive encoding",
+    )
+    cdc_parser.add_argument(
+        "--min-size", type=int, default=64, help="Minimum chunk size (default: 64)"
+    )
+    cdc_parser.add_argument(
+        "--avg-size", type=int, default=256, help="Average chunk size (default: 256)"
+    )
+    cdc_parser.add_argument(
+        "--max-size", type=int, default=1024, help="Maximum chunk size (default: 1024)"
+    )
+
+    # benchmark subcommand
+    benchmark_parser = subparsers.add_parser(
+        "benchmark",
+        help="Benchmark Rabin-Karp matcher against built-in bytes.find().",
+    )
+    benchmark_parser.add_argument(
+        "--size", type=int, default=1_000_000, help="Synthetic stream size in bytes (default: 1,000,000)"
+    )
+    benchmark_parser.add_argument(
+        "--pattern-len", type=int, default=16, help="Pattern length in bytes (default: 16)"
+    )
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command is None:
+        parser.print_help()
+        return 1
+
+    if args.command == "downloads":
+        compare_downloads(args.capture, args.pattern)
+        return 0
+
+    if args.command == "file":
+        delta, opcodes = compare_files(args.capture, args.target)
+        print(f"Total delta: {delta}, opcodes: {len(opcodes)}")
+        return 0
+
+    if args.command == "rabin":
+        if args.pattern is not None:
+            pattern_bytes = args.pattern.encode("utf-8")
+        else:
+            with open(args.pattern_file, "rb") as pf:
+                pattern_bytes = pf.read()
+
+        if args.stream:
+            with open(args.capture, "rb") as cf:
+                matches = list(
+                    stream_rabin_karp_matcher(cf, pattern_bytes, d=args.radix, q=args.modulus)
+                )
+        else:
+            with open(args.capture, "rb") as cf:
+                data = cf.read()
+            matches = rabin_karp_matcher(data, pattern_bytes, d=args.radix, q=args.modulus)
+
+        print(f"Found {len(matches)} match(es): {matches}")
+        return 0
+
+    if args.command == "simulate":
+        with open(args.target, "rb") as tf:
+            payload = tf.read()
+        if args.entropy_file:
+            entropy_stream = EntropyStream.from_file(args.entropy_file)
+        else:
+            entropy_stream = EntropyStream.from_seed(args.seed, args.entropy_size)
+
+        metrics = run_simulation(payload, entropy_stream, min_match_len=args.min_match)
+        print("=== Legacy Entropy-Pointer Simulation Report ===")
+        print(f"Round-trip Verified:   {metrics['verified']}")
+        print(f"Raw Size:              {metrics['raw_size']} bytes")
+        print(f"Wire Size:             {metrics['wire_size']} bytes")
+        print(f"Compression Ratio:     {metrics['compression_ratio']}")
+        print(f"Pointer Tokens:        {metrics['pointer_tokens_count']} ({metrics['pointer_covered_bytes']} bytes)")
+        print(f"Literal Tokens:        {metrics['literal_tokens_count']} ({metrics['literal_covered_bytes']} bytes)")
+        return 0
+
+    if args.command == "predict":
+        with open(args.target, "rb") as tf:
+            payload = tf.read()
+        enc_model = OnlineContextModel() if args.model == "context" else AdaptiveByteModel()
+        dec_model = OnlineContextModel() if args.model == "context" else AdaptiveByteModel()
+        cache = None
+        if args.cache_file:
+            cache = SharedContextCache()
+            with open(args.cache_file, "rb") as cf:
+                cache.add_data(cf.read())
+
+        metrics = run_predictive_simulation(
+            payload,
+            use_cdc=not args.no_cdc,
+            encoder_model=enc_model,
+            decoder_model=dec_model,
+            context_cache=cache,
+            drop_rate=args.drop_rate,
+            corruption_rate=args.corruption_rate,
+            seed=args.seed,
+        )
+        print("=== Predictive Arithmetic Coding Simulation Report ===")
+        print(f"Round-trip Verified:   {metrics['verified']}")
+        print(f"Raw Size:              {metrics['raw_size']} bytes")
+        print(f"Compressed Payload:    {metrics['compressed_payload_bytes']} bytes")
+        print(f"Total Wire Size:       {metrics['total_wire_bytes']} bytes")
+        print(f"Bits/Input Byte:       {metrics['bits_per_input_byte']}")
+        print(f"Compression Ratio:     {metrics['compression_ratio']}")
+        print(f"Wire Ratio:            {metrics['wire_compression_ratio']}")
+        print(f"Packets / Cache Hits:  {metrics['total_packets']} / {metrics['cache_hits']}")
+        if args.compare_legacy:
+            comp = compare_transmission_strategies(payload, entropy_seed=args.seed)
+            print(f"Legacy Wire Size:      {comp['legacy_entropy_pointers']['wire_size']} bytes")
+        return 0
+
+    if args.command == "xor":
+        with open(args.target, "rb") as tf:
+            msg = tf.read()
+        if args.predictive:
+            res = run_predictive_residual_simulation(
+                msg, state_desync_ber=args.ber, noise_seed=args.noise_seed
+            )
+            print("=== Predictive Residual Stream Report ===")
+            print(f"Exact Match:           {res['exact_match']}")
+            print(f"Bits/Input Byte:       {res['bits_per_input_byte']}")
+            print(f"Message Entropy:       {res['message_entropy']} bits/byte")
+            print(f"Residual Entropy:      {res['residual_entropy']} bits/byte")
+            print(f"Prediction Hit Rate:   {res['prediction_hit_rate']}")
+            print(f"Bit Errors:            {res['message_bit_errors']}")
+        else:
+            if args.entropy_file:
+                with open(args.entropy_file, "rb") as ef:
+                    entropy_pad = ef.read()
+            else:
+                from simulation import generate_prng_entropy
+                entropy_pad = generate_prng_entropy(
+                    args.seed if args.seed is not None else 42, len(msg)
+                )
+            res = run_xor_simulation(
+                msg,
+                entropy_pad=entropy_pad,
+                receiver_ber=args.ber,
+                noise_seed=args.noise_seed,
+            )
+            print("=== XOR Stream Simulation Report ===")
+            print(f"Exact Match:           {res['exact_match']}")
+            print(f"Ciphertext Entropy:    {res['ciphertext_entropy']} bits/byte")
+            print(f"Bit Errors:            {res['message_bit_errors']}")
+        return 0
+
+    if args.command == "channel":
+        with open(args.target, "rb") as tf:
+            payload = tf.read()
+        res = simulate_packet_transfer(
+            payload,
+            drop_rate=args.drop_rate,
+            corruption_rate=args.corruption_rate,
+            max_packet_size=args.max_packet_size,
+            use_arithmetic_coding=not args.no_arithmetic,
+            seed=args.seed,
+        )
+        print("=== Lossy Wireless Channel Simulation Report ===")
+        for k, v in res.items():
+            print(f"  {k}: {v}")
+        return 0
+
+    if args.command == "cdc":
+        with open(args.target, "rb") as tf:
+            payload = tf.read()
+        if args.entropy_file:
+            with open(args.entropy_file, "rb") as ef:
+                ref_data = ef.read()
+            stats = evaluate_chunk_overlap(
+                payload,
+                ref_data,
+                min_size=args.min_size,
+                avg_size=args.avg_size,
+                max_size=args.max_size,
+            )
+            print("=== CDC Chunk Overlap Report ===")
+            print(f"Payload Chunks:        {stats['payload_chunks']}")
+            print(f"Matched Chunks:        {stats['matched_chunks']}")
+            print(f"Byte Hit Ratio:        {stats['byte_hit_ratio']}")
+        elif args.cache_file:
+            cache = SharedContextCache()
+            with open(args.cache_file, "rb") as cf:
+                cache.add_data(
+                    cf.read(),
+                    min_size=args.min_size,
+                    avg_size=args.avg_size,
+                    max_size=args.max_size,
+                )
+            packets, stats = encode_cdc_packets(
+                payload,
+                context_cache=cache,
+                min_size=args.min_size,
+                avg_size=args.avg_size,
+                max_size=args.max_size,
+            )
+            print("=== CDC Shared Context Cache & Predictive Encoding Report ===")
+            print(f"Total Chunks:          {stats['total_chunks']}")
+            print(f"Cache Hits:            {stats['cache_hits']}")
+            print(f"Encoded Chunks:        {stats['encoded_chunks']}")
+            print(f"Total Packets:         {len(packets)}")
+        else:
+            chunks = chunk_data(
+                payload,
+                min_size=args.min_size,
+                avg_size=args.avg_size,
+                max_size=args.max_size,
+            )
+            print(f"Generated {len(chunks)} content-defined chunks for {len(payload)} bytes.")
+        return 0
+
+    if args.command == "benchmark":
+        return run_benchmark(size=args.size, pattern_len=args.pattern_len)
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
