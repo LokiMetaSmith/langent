@@ -165,16 +165,17 @@ int main(void) {{
     langent_rans_enc_t enc;
     uint8_t out_buf[512];
     langent_rans_enc_init(&enc, out_buf, sizeof(out_buf));
-    for (size_t i = 0U; i < msg_len; ++i) {{
-        uint8_t sym = msg[i];
+    for (size_t i = msg_len; i > 0U; --i) {{
+        size_t step_idx = i - 1U;
+        uint8_t sym = msg[step_idx];
         uint16_t start = (uint16_t)cdf[sym];
         uint16_t freq = (uint16_t)(cdf[sym + 1U] - cdf[sym]);
         uint32_t before_state = enc.state;
         assert(langent_rans_enc_put(&enc, start, freq) == 0);
         fprintf(
             stderr,
-            "[C ENC] step=%zu sym=%u (0x%02x) start=%u freq=%u state_before=0x%08x state_after=0x%08x pos=%zu\\n",
-            i,
+            "[C ENC] rev_step=%zu sym=%u (0x%02x) start=%u freq=%u state_before=0x%08x state_after=0x%08x pos=%zu\\n",
+            step_idx,
             (unsigned)sym,
             (unsigned)sym,
             (unsigned)start,
