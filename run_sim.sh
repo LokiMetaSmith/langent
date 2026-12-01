@@ -52,6 +52,10 @@ echo "--- [H] Hutter Total-Cost Amortization Benchmark (25 Transmissions) ---"
 python3 test_file_similarity.py amortize -t README.md --prior-file simulation.py --repeats 25 --coder rans
 
 echo ""
-echo "--- [I] LLM predictor ---"
+echo "--- [I] Short 256-Byte Telemetry Frames: Pruned NGram vs. zlib ---"
+python3 test_file_similarity.py amortize --telemetry-frames --repeats 60 --min-count 2 --coder rans
+
+echo ""
+echo "--- [j] LLM predictor ---"
 #python3 test_file_similarity.py channel -t README.md --model llm --llm-host 127.0.0.1 --llm-port 8080 --llm-endpoint /completion --coder rans
 python3 test_file_similarity.py predict -t README.md --model llm --llm-host 100.64.0.12 --llm-port 8000
