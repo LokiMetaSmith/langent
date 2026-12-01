@@ -1,12 +1,16 @@
 """
-Tests for llm_predictor.py - Network-port LLM PredictiveModel over localhost HTTP.
+Tests for llm_predictor.py - Network-port LLM PredictiveModel & TokenPredictiveModel over localhost HTTP.
 """
 
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from llm_predictor import LLMPredictiveModel, quantize_logprobs_to_freqs
+from llm_predictor import (
+    LLMPredictiveModel,
+    LLMTokenPredictiveModel,
+    quantize_logprobs_to_freqs,
+)
 from protocol import (
     CODER_ARITHMETIC,
     CODER_RANS,
@@ -14,6 +18,8 @@ from protocol import (
     simulate_packet_transfer,
 )
 from test_file_similarity import main
+
+_TELEMETRY_LINE = '{"node":"strat-01","status":"NOMINAL"}\n'
 
 
 class _MockLLMHandler(BaseHTTPRequestHandler):
@@ -24,14 +30,21 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         prompt: str = body.get("prompt", "")
 
-        # Deterministic context-aware predictions
-        if prompt.endswith('{"node":"'):
-            top = {"strat-01": -0.05, "strat-02": -3.2}
-        elif prompt.endswith('status":"'):
-            top = {"NOMINAL": -0.02, "WARN": -4.1}
-        else:
-            # Predict likely ASCII/JSON characters
-            top = {'"': -1.2, ":": -1.3, ",": -1.4, "}": -1.5, "\n": -1.6, "s": -1.8}
+        # Align prompt suffix with the repeating telemetry schema (simulating an LLM's context prediction)
+        tail = prompt[-len(_TELEMETRY_LINE) :]
+        matched_len = 0
+        for k in range(len(tail), 0, -1):
+            if _TELEMETRY_LINE.startswith(tail[-k:]):
+                matched_len = k
+                break
+
+        remainder = _TELEMETRY_LINE[matched_len:] if matched_len < len(_TELEMETRY_LINE) else _TELEMETRY_LINE
+        # Offer both the full remaining subword/chunk and shorter prefixes as top-K candidates
+        top = {
+            remainder: -0.05,
+            remainder[: max(1, len(remainder) // 2)]: -2.5,
+            remainder[0]: -3.0,
+        }
 
         resp = {
             "id": "cmpl-test",
@@ -63,7 +76,7 @@ def test_llm_predictive_model_over_localhost_port():
     thread.start()
 
     try:
-        payload = b'{"node":"strat-01","status":"NOMINAL"}\n' * 6
+        payload = _TELEMETRY_LINE.encode("utf-8") * 6
         for coder in (CODER_ARITHMETIC, CODER_RANS):
             enc = LLMPredictiveModel(host="127.0.0.1", port=port)
             dec = LLMPredictiveModel(host="127.0.0.1", port=port)
@@ -77,7 +90,47 @@ def test_llm_predictive_model_over_localhost_port():
             )
             assert res["reconstructed_successfully"] is True
             assert res["compressed_payload_bytes"] < len(payload)
-            assert res["bits_per_input_byte"] < 4.5
+            assert res["bits_per_input_byte"] < 2.0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_llm_subword_token_stream_reduces_calls_and_compresses():
+    request_count = 0
+    lock = threading.Lock()
+
+    class _CountingSubwordHandler(_MockLLMHandler):
+        def do_POST(self):
+            nonlocal request_count
+            with lock:
+                request_count += 1
+            super().do_POST()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CountingSubwordHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        payload = _TELEMETRY_LINE.encode("utf-8") * 6  # 234 bytes
+        for coder in (CODER_ARITHMETIC, CODER_RANS):
+            request_count = 0
+            enc = LLMTokenPredictiveModel(host="127.0.0.1", port=port)
+            dec = LLMTokenPredictiveModel(host="127.0.0.1", port=port)
+
+            res = simulate_packet_transfer(
+                payload,
+                encoder_model=enc,
+                decoder_model=dec,
+                coder=coder,
+                is_token_stream=True,
+                drop_rate=0.0,
+            )
+            assert res["reconstructed_successfully"] is True
+            assert res["bits_per_input_byte"] < 1.0
+            # Multi-byte subword tokens require far fewer HTTP calls than byte-by-byte coding
+            assert request_count < len(payload) // 4
     finally:
         server.shutdown()
         server.server_close()
@@ -91,7 +144,7 @@ def test_cli_channel_with_llm_port(tmp_path, capsys):
 
     try:
         target = tmp_path / "telemetry.json"
-        target.write_bytes(b'{"node":"strat-01","status":"NOMINAL"}\n' * 4)
+        target.write_bytes(_TELEMETRY_LINE.encode("utf-8") * 4)
 
         ret = main(
             [
@@ -100,6 +153,7 @@ def test_cli_channel_with_llm_port(tmp_path, capsys):
                 str(target),
                 "--model",
                 "llm",
+                "--token-stream",
                 "--llm-host",
                 "127.0.0.1",
                 "--llm-port",
