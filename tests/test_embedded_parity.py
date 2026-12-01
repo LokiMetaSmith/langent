@@ -122,7 +122,8 @@ def test_multi_byte_c99_rans_and_ngram_parity_with_protocol(tmp_path: Path):
             f"start={s} freq={f} x_before=0x{pre_x:08x} x_after=0x{py_dec.x:08x}"
         )
         decoded_bytes.append(sym)
-    py_decoded = bytes(decoded_bytes)    assert py_decoded == message
+    py_decoded = bytes(decoded_bytes)
+    assert py_decoded == message
 
     gcc = shutil.which("gcc")
     if gcc is None:
