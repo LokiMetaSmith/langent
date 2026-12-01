@@ -175,3 +175,27 @@ def test_simulate_packet_transfer_clean_and_lossy():
     assert lossy["reconstructed_successfully"] is False
     assert lossy["recovered_payload_bytes"] > 0
 
+def test_rans_coder_roundtrip_and_compression():
+    from protocol import CODER_RANS, rans_decode_bytes, rans_encode_bytes
+
+    structured = b"rANS integer-state entropy coding test payload. " * 30
+    compressed = rans_encode_bytes(structured, model=AdaptiveByteModel())
+    assert len(compressed) < len(structured)
+
+    decompressed = rans_decode_bytes(
+        compressed, decoded_length=len(structured), model=AdaptiveByteModel()
+    )
+    assert decompressed == structured
+
+    # Packet-level rANS framing + sliding-window keyframe carryover
+    packets = fragment_payload(
+        structured,
+        max_payload_per_packet=256,
+        use_arithmetic_coding=True,
+        reset_model_per_packet=False,
+        keyframe_interval=2,
+        coder=CODER_RANS,
+    )
+    assert [p.state_reset for p in packets] == [True, False, True, False, True, False]
+    assert all(p.is_rans for p in packets)
+    assert reassemble_packets(packets) == structured

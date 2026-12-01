@@ -421,6 +421,24 @@ def build_parser() -> argparse.ArgumentParser:
     channel_parser.add_argument(
         "--seed", type=int, default=42, help="PRNG seed for channel simulation (default: 42)"
     )
+    channel_parser.add_argument(
+        "--coder",
+        choices=["arithmetic", "rans"],
+        default="arithmetic",
+        help="Entropy coder backend: 'arithmetic' or 'rans' (default: arithmetic)",
+    )
+    channel_parser.add_argument(
+        "--fec-nsym",
+        type=int,
+        default=0,
+        help="Reed-Solomon parity symbols per 255-byte block (0 disables FEC, e.g., 16 repairs up to 8 corrupted bytes/block)",
+    )
+    channel_parser.add_argument(
+        "--keyframe-interval",
+        type=int,
+        default=0,
+        help="Packets between model state resets (0 resets every packet; >0 enables carryover) (default: 0)",
+    )
 
     # cdc subcommand
     cdc_parser = subparsers.add_parser(
@@ -594,11 +612,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             payload = tf.read()
         res = simulate_packet_transfer(
             payload,
-            drop_rate=args.drop_rate,
-            corruption_rate=args.corruption_rate,
-            max_packet_size=args.max_packet_size,
-            use_arithmetic_coding=not args.no_arithmetic,
-            seed=args.seed,
+            drop_rate=parsed_args.drop_rate,
+            corruption_rate=parsed_args.corruption_rate,
+            max_packet_size=parsed_args.packet_size,
+            use_arithmetic_coding=not parsed_args.no_arithmetic,
+            seed=parsed_args.seed,
+            coder=parsed_args.coder,
+            reset_model_per_packet=(parsed_args.keyframe_interval == 0),
+            keyframe_interval=parsed_args.keyframe_interval,
+            fec_nsym=parsed_args.fec_nsym,
         )
         print("=== Lossy Wireless Channel Simulation Report ===")
         for k, v in res.items():

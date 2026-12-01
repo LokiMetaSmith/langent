@@ -305,7 +305,11 @@ class OnlineContextModel(BasePredictiveModel):
         step_weight: int = DEFAULT_STEP_WEIGHT,
         max_total: int = DEFAULT_MAX_TOTAL,
         base_table: Optional[List[List[int]]] = None,
+        max_row_total: Optional[int] = None,
     ):
+        # `max_row_total` is the pre-refactor name for `max_total` (kept for compatibility).
+        if max_row_total is not None:
+            max_total = max_row_total
         super().__init__(vocab_size=vocab_size, step_weight=step_weight, max_total=max_total)
         self._prev_symbol: int = 0
 
@@ -664,5 +668,3 @@ if __name__ == "__main__":
     print("\n=== 2. Uniform Random Noise Payload (Shannon Limit Test) ===")
     for name, res in compare_transmission_strategies(random_sample).items():
         print(f"  {name}: {res}")
-
-```

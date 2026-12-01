@@ -34,3 +34,11 @@ python3 test_file_similarity.py cdc -t README.md -c README.md
 echo ""
 echo "--- [D] Lossy Wireless Channel Simulation (15% Packet Drop) ---"
 python3 test_file_similarity.py channel -t README.md --drop-rate 0.15 --seed 42
+
+echo ""
+echo "--- [E] rANS Backend & Sliding-Window Keyframe Carryover ---"
+python3 test_file_similarity.py channel -t README.md --coder rans --keyframe-interval 3 --drop-rate 0.0
+
+echo ""
+echo "--- [F] Reed-Solomon FEC Recovery (50% Packet Corruption, RS nsym=8) ---"
+python3 test_file_similarity.py channel -t README.md --coder rans --corruption-rate 0.5 --fec-nsym 8 --seed 42

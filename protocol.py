@@ -6,10 +6,12 @@ predictive model, packet-isolated coder states to prevent error propagation over
 wireless links, CRC32 integrity verification, and channel simulation.
 """
 
+import bisect
 import random
 import struct
 import zlib
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union
+from fec import ReedSolomonError, fec_decode_frame, fec_encode_frame
 
 MAGIC_BYTES = b"LN"  # Langent Network protocol identifier
 PROTOCOL_VERSION = 2
@@ -32,6 +34,7 @@ FLAG_LAST_PACKET = 0x01
 FLAG_TOKEN_STREAM = 0x02
 FLAG_ARITHMETIC_CODED = 0x04
 FLAG_STATE_RESET = 0x08  # Coder interval (and optionally model state) resets on this packet
+FLAG_RANS_CODED = 0x10  # Entropy-coded payload uses the rANS backend instead of the arithmetic coder
 
 # 32-bit integer arithmetic coding constants (Rissanen-Pasco renormalization)
 CODE_VALUE_BITS = 32
@@ -332,6 +335,164 @@ def arithmetic_decode_bytes(
     return bytes(decoder.decode_symbol() for _ in range(decoded_length))
 
 
+# ---------------------------------------------------------------------------
+# rANS (range Asymmetric Numeral Systems) backend
+# ---------------------------------------------------------------------------
+
+RANS_PROB_BITS = 16
+RANS_PROB_SCALE = 1 << RANS_PROB_BITS
+RANS_L = 1 << 23  # Lower bound of normalized state interval [L, 256 * L)
+RANS_STATE_BYTES = 4
+
+
+def quantize_cdf(cdf: Sequence[int], prob_bits: int = RANS_PROB_BITS) -> List[int]:
+    """
+    Deterministically rescale an integer CDF so its total is exactly 2**prob_bits,
+    preserving every non-zero symbol frequency (>= 1). Pure integer arithmetic, so the
+    result is bit-exact on every platform.
+    """
+    target = 1 << prob_bits
+    total = cdf[-1]
+    if total == target:
+        return list(cdf)
+    if total <= 0:
+        raise ValueError(f"Invalid CDF total {total}")
+
+    n = len(cdf) - 1
+    freqs = [0] * n
+    for i in range(n):
+        f = cdf[i + 1] - cdf[i]
+        if f > 0:
+            freqs[i] = max(1, (f * target) // total)
+
+    diff = target - sum(freqs)
+    if diff != 0:
+        # Distribute the rounding residual over the most probable symbols first.
+        order = sorted(range(n), key=lambda i: (-freqs[i], i))
+        idx = 0
+        while diff != 0:
+            sym = order[idx % n]
+            if diff > 0:
+                freqs[sym] += 1
+                diff -= 1
+            elif freqs[sym] > 1:
+                freqs[sym] -= 1
+                diff += 1
+            idx += 1
+            if idx > 4 * target:
+                raise ValueError("Unable to quantize CDF (too many active symbols)")
+
+    out = [0] * (n + 1)
+    running = 0
+    for i, f in enumerate(freqs):
+        running += f
+        out[i + 1] = running
+    return out
+
+
+class RANSEncoder:
+    """
+    Integer-state byte-wise rANS encoder driven by a shared PredictiveModel.
+
+    rANS is LIFO: symbols are modeled forward (so adaptive models see the true
+    causal context) and the recorded (start, freq) pairs are then coded in reverse.
+    The resulting stream decodes forward. Each step is a single integer
+    divide/modulo plus byte-aligned renormalization, which avoids the per-bit
+    carry/follow loops of the classic arithmetic coder.
+    """
+
+    def __init__(self, model: PredictiveModel):
+        self.model = model
+        self._steps: List[Tuple[int, int]] = []
+
+    def encode_symbol(self, symbol: int) -> None:
+        cdf = quantize_cdf(self.model.get_cdf())
+        start = cdf[symbol]
+        freq = cdf[symbol + 1] - start
+        if freq <= 0:
+            raise ValueError(f"Zero-probability symbol {symbol} cannot be losslessly encoded")
+        self._steps.append((start, freq))
+        self.model.observe(symbol)
+
+    def finish(self) -> bytes:
+        x = RANS_L
+        out = bytearray()
+        x_max_base = (RANS_L >> RANS_PROB_BITS) << 8
+        for start, freq in reversed(self._steps):
+            x_max = x_max_base * freq
+            while x >= x_max:
+                out.append(x & 0xFF)
+                x >>= 8
+            x = ((x // freq) << RANS_PROB_BITS) + (x % freq) + start
+        out.extend(x.to_bytes(RANS_STATE_BYTES, "little"))
+        out.reverse()
+        return bytes(out)
+
+
+class RANSDecoder:
+    """Forward rANS decoder mirroring RANSEncoder with an identical PredictiveModel."""
+
+    def __init__(self, model: PredictiveModel, compressed_data: bytes):
+        if len(compressed_data) < RANS_STATE_BYTES:
+            raise ValueError("rANS stream too short to contain initial state")
+        self.model = model
+        self.data = compressed_data
+        self.x = int.from_bytes(compressed_data[:RANS_STATE_BYTES], "big")
+        self._pos = RANS_STATE_BYTES
+
+    def decode_symbol(self) -> int:
+        cdf = quantize_cdf(self.model.get_cdf())
+        slot = self.x & (RANS_PROB_SCALE - 1)
+        symbol = bisect.bisect_right(cdf, slot) - 1
+        start = cdf[symbol]
+        freq = cdf[symbol + 1] - start
+        self.x = freq * (self.x >> RANS_PROB_BITS) + slot - start
+        while self.x < RANS_L:
+            nxt = self.data[self._pos] if self._pos < len(self.data) else 0
+            self._pos += 1
+            self.x = (self.x << 8) | nxt
+        self.model.observe(symbol)
+        return symbol
+
+
+def rans_encode_bytes(data: bytes, model: Optional[PredictiveModel] = None) -> bytes:
+    """Compress a byte sequence into an rANS stream."""
+    active_model = model if model is not None else AdaptiveByteModel()
+    encoder = RANSEncoder(active_model)
+    for b in data:
+        encoder.encode_symbol(b)
+    return encoder.finish()
+
+
+def rans_decode_bytes(
+    compressed_data: bytes,
+    decoded_length: int,
+    model: Optional[PredictiveModel] = None,
+) -> bytes:
+    """Decompress `decoded_length` bytes from an rANS stream."""
+    if decoded_length == 0:
+        return b""
+    active_model = model if model is not None else AdaptiveByteModel()
+    decoder = RANSDecoder(active_model, compressed_data)
+    return bytes(decoder.decode_symbol() for _ in range(decoded_length))
+
+
+CODER_ARITHMETIC = "arithmetic"
+CODER_RANS = "rans"
+CODERS = (CODER_ARITHMETIC, CODER_RANS)
+
+
+def entropy_encode_bytes(
+    data: bytes, model: Optional[PredictiveModel] = None, coder: str = CODER_ARITHMETIC
+) -> bytes:
+    """Dispatch to the selected entropy coder backend."""
+    if coder == CODER_RANS:
+        return rans_encode_bytes(data, model=model)
+    if coder == CODER_ARITHMETIC:
+        return arithmetic_encode_bytes(data, model=model)
+    raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
+
+
 class Packet:
     """
     Structured packet frame with CRC32 integrity checking and independent coder state support.
@@ -346,7 +507,12 @@ class Packet:
         is_token_stream: bool = False,
         is_arithmetic_coded: bool = False,
         state_reset: bool = True,
+        is_rans: bool = False,
     ):
+        """
+        `is_arithmetic_coded` marks the payload as entropy-coded by a shared predictor.
+        `is_rans` additionally selects the rANS backend for that entropy-coded payload.
+        """
         self.seq_num = seq_num
         self.payload = payload
         self.decoded_length = len(payload) if decoded_length is None else decoded_length
@@ -354,6 +520,7 @@ class Packet:
         self.is_token_stream = is_token_stream
         self.is_arithmetic_coded = is_arithmetic_coded
         self.state_reset = state_reset
+        self.is_rans = is_rans
 
     @property
     def flags(self) -> int:
@@ -366,7 +533,16 @@ class Packet:
             f |= FLAG_ARITHMETIC_CODED
         if self.state_reset:
             f |= FLAG_STATE_RESET
+        if self.is_rans:
+            f |= FLAG_RANS_CODED
         return f
+
+    @property
+    def coder(self) -> Optional[str]:
+        """Entropy coder backend for this packet, or None if the payload is raw."""
+        if not self.is_arithmetic_coded:
+            return None
+        return CODER_RANS if self.is_rans else CODER_ARITHMETIC
 
     def serialize(self) -> bytes:
         """Serialize packet into binary frame with CRC32."""
@@ -423,6 +599,7 @@ class Packet:
             is_token_stream=bool(flags & FLAG_TOKEN_STREAM),
             is_arithmetic_coded=bool(flags & FLAG_ARITHMETIC_CODED),
             state_reset=bool(flags & FLAG_STATE_RESET),
+            is_rans=bool(flags & FLAG_RANS_CODED),
         )
 
 
@@ -433,39 +610,60 @@ def fragment_payload(
     use_arithmetic_coding: bool = True,
     model: Optional[PredictiveModel] = None,
     reset_model_per_packet: bool = True,
+    coder: str = CODER_ARITHMETIC,
+    keyframe_interval: int = 0,
+    start_seq: int = 0,
 ) -> List[Packet]:
     """
     Fragments a payload into framed Packet objects.
-    When `use_arithmetic_coding=True`, each chunk is independently arithmetic-coded
-    with `state_reset=True` so packet drops over wireless links do not corrupt
-    subsequent packets.
+
+    When `use_arithmetic_coding=True`, each chunk is entropy-coded with the selected
+    `coder` backend ("arithmetic" or "rans").
+
+    - `reset_model_per_packet=True` (default): every packet is a self-contained
+      keyframe (`state_reset=True`) so drops never desynchronize later packets.
+    - `reset_model_per_packet=False`: the predictive model keeps adapting across
+      packets (sliding-window context carryover). The first packet, and every
+      `keyframe_interval`-th packet when > 0, is still emitted as a keyframe so the
+      receiver has bounded resynchronization points.
     """
+    if coder not in CODERS:
+        raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
+    use_rans = use_arithmetic_coding and coder == CODER_RANS
     if not payload:
         return [
             Packet(
-                0,
+                start_seq,
                 b"",
                 decoded_length=0,
                 is_last=True,
                 is_token_stream=is_token_stream,
                 is_arithmetic_coded=use_arithmetic_coding,
                 state_reset=True,
+                is_rans=use_rans,
             )
         ]
 
     active_model = model if model is not None else AdaptiveByteModel()
     packets: List[Packet] = []
     total_len = len(payload)
-    seq = 0
+    seq = start_seq
 
     for offset in range(0, total_len, max_payload_per_packet):
         raw_chunk = payload[offset : offset + max_payload_per_packet]
         is_last = (offset + max_payload_per_packet) >= total_len
 
+        index = seq - start_seq
+        is_keyframe = (
+            reset_model_per_packet
+            or index == 0
+            or (keyframe_interval > 0 and index % keyframe_interval == 0)
+        )
+
         if use_arithmetic_coding:
-            if reset_model_per_packet:
+            if is_keyframe:
                 active_model.reset()
-            wire_payload = arithmetic_encode_bytes(raw_chunk, model=active_model)
+            wire_payload = entropy_encode_bytes(raw_chunk, model=active_model, coder=coder)
         else:
             wire_payload = raw_chunk
 
@@ -477,7 +675,8 @@ def fragment_payload(
                 is_last=is_last,
                 is_token_stream=is_token_stream,
                 is_arithmetic_coded=use_arithmetic_coding,
-                state_reset=reset_model_per_packet,
+                state_reset=is_keyframe,
+                is_rans=use_rans,
             )
         )
         seq += 1
@@ -496,6 +695,10 @@ def decode_packet_payload(
     active_model = model if model is not None else AdaptiveByteModel()
     if pkt.state_reset:
         active_model.reset()
+    if pkt.is_rans:
+        return rans_decode_bytes(
+            pkt.payload, decoded_length=pkt.decoded_length, model=active_model
+        )
     return arithmetic_decode_bytes(
         pkt.payload, decoded_length=pkt.decoded_length, model=active_model
     )
@@ -570,7 +773,6 @@ class LossyWirelessChannel:
         }
         return received, stats
 
-
 def simulate_packet_transfer(
     payload: bytes,
     drop_rate: float = 0.0,
@@ -580,21 +782,34 @@ def simulate_packet_transfer(
     encoder_model: Optional[PredictiveModel] = None,
     decoder_model: Optional[PredictiveModel] = None,
     seed: Optional[int] = None,
+    coder: str = CODER_ARITHMETIC,
+    reset_model_per_packet: bool = True,
+    keyframe_interval: int = 0,
+    fec_nsym: int = 0,
 ) -> Dict[str, Union[int, float, bool]]:
     """
-    Simulates encoding, framing, and sending a payload over a lossy wireless channel,
-    evaluating both compression efficiency (bits/byte) and block-isolated recovery.
+    Simulates encoding, framing, optional Reed-Solomon FEC parity protection,
+    and transmission over a lossy wireless channel.
     """
     packets = fragment_payload(
         payload,
         max_payload_per_packet=max_packet_size,
         use_arithmetic_coding=use_arithmetic_coding,
         model=encoder_model,
-        reset_model_per_packet=True,
+        reset_model_per_packet=reset_model_per_packet,
+        coder=coder,
+        keyframe_interval=keyframe_interval,
     )
-    wire_frames = [pkt.serialize() for pkt in packets]
+    raw_frames = [pkt.serialize() for pkt in packets]
+    wire_frames = (
+        [fec_encode_frame(frame, fec_nsym) for frame in raw_frames]
+        if fec_nsym > 0
+        else raw_frames
+    )
+
     compressed_payload_bytes = sum(len(pkt.payload) for pkt in packets)
     total_wire_bytes = sum(len(frame) for frame in wire_frames)
+    fec_parity_bytes = total_wire_bytes - sum(len(f) for f in raw_frames)
 
     channel = LossyWirelessChannel(
         drop_rate=drop_rate, corruption_rate=corruption_rate, seed=seed
@@ -603,21 +818,29 @@ def simulate_packet_transfer(
 
     valid_packets: List[Packet] = []
     crc_errors = 0
+    fec_unrecoverable = 0
+    fec_corrected_bytes = 0
 
     for frame in delivered_frames:
         try:
-            pkt = Packet.deserialize(frame)
+            if fec_nsym > 0:
+                repaired_frame, fixed = fec_decode_frame(frame, fec_nsym)
+                fec_corrected_bytes += fixed
+            else:
+                repaired_frame = frame
+            pkt = Packet.deserialize(repaired_frame)
             valid_packets.append(pkt)
+        except ReedSolomonError:
+            fec_unrecoverable += 1
         except ValueError:
             crc_errors += 1
 
-    # Because each packet resets coder state, valid packets can still be decoded
-    # independently even when sibling packets are dropped.
     dec_model = decoder_model if decoder_model is not None else AdaptiveByteModel()
     recovered_bytes = 0
     for pkt in sorted(valid_packets, key=lambda p: p.seq_num):
-        decoded_chunk = decode_packet_payload(pkt, model=dec_model)
-        recovered_bytes += len(decoded_chunk)
+        if pkt.state_reset or reset_model_per_packet:
+            decoded_chunk = decode_packet_payload(pkt, model=dec_model)
+            recovered_bytes += len(decoded_chunk)
 
     can_reconstruct = False
     try:
@@ -637,12 +860,15 @@ def simulate_packet_transfer(
     return {
         "raw_payload_bytes": len(payload),
         "compressed_payload_bytes": compressed_payload_bytes,
+        "fec_parity_bytes": fec_parity_bytes,
         "total_wire_bytes": total_wire_bytes,
         "bits_per_input_byte": round(bits_per_input_byte, 4),
         "total_packets": len(packets),
         "packets_sent": channel_stats["total_sent"],
         "packets_dropped": channel_stats["dropped"],
         "packets_corrupted": channel_stats["corrupted"],
+        "fec_corrected_bytes": fec_corrected_bytes,
+        "fec_unrecoverable": fec_unrecoverable,
         "crc_errors_detected": crc_errors,
         "valid_packets_received": len(valid_packets),
         "recovered_payload_bytes": recovered_bytes,

@@ -32,17 +32,26 @@ DEFAULT_MAX_CHUNK_SIZE = 1400
 DEFAULT_CHUNK_MASK = 0x3FF  # 1024-byte average chunk boundary mask (MTU-aligned)
 
 
+def mask_for_avg_size(avg_size: int) -> int:
+    """Boundary mask whose expected trigger spacing ~= the largest power of two <= avg_size."""
+    if avg_size <= 1:
+        return 0
+    return (1 << (avg_size.bit_length() - 1)) - 1
+
+
 def chunk_data(
     data: bytes,
     min_size: int = DEFAULT_MIN_CHUNK_SIZE,
     avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
     max_size: int = DEFAULT_MAX_CHUNK_SIZE,
-    mask: int = DEFAULT_CHUNK_MASK,
+    mask: Optional[int] = None,
 ) -> List[Chunk]:
 
     """
     Partition byte data into variable-sized chunks using a rolling hash boundary.
     """
+    if mask is None:
+        mask = mask_for_avg_size(avg_size)
     if not data:
         return []
 
@@ -120,7 +129,7 @@ class SharedContextCache:
         min_size: int = DEFAULT_MIN_CHUNK_SIZE,
         avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
         max_size: int = DEFAULT_MAX_CHUNK_SIZE,
-        mask: int = DEFAULT_CHUNK_MASK,
+        mask: Optional[int] = None,
     ) -> List[Chunk]:
         chunks = chunk_data(
             data, min_size=min_size, avg_size=avg_size, max_size=max_size, mask=mask
@@ -146,7 +155,7 @@ def encode_cdc_packets(
     min_size: int = DEFAULT_MIN_CHUNK_SIZE,
     avg_size: int = DEFAULT_AVG_CHUNK_SIZE,
     max_size: int = DEFAULT_MAX_CHUNK_SIZE,
-    mask: int = DEFAULT_CHUNK_MASK,
+    mask: Optional[int] = None,
 ) -> Tuple[List[Packet], Dict[str, int]]:
     """
     Partition `payload` along content-defined boundaries and encode each chunk into an
