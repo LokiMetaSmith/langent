@@ -744,32 +744,23 @@ def benchmark_hutter_amortization(
     reset_model_per_packet: bool = True,
     keyframe_interval: int = 0,
     min_count: int = 1,
-    extra_models: Optional[Sequence[Tuple[str, PredictiveModel, Optional[int]]]] = None,
+    extra_models: Optional[
+        Sequence[Tuple[str, Union[PredictiveModel, TokenPredictiveModel], Optional[int]]]
+    ] = None,
 ) -> Dict[str, object]:
     """
     Evaluate total amortized system cost (model_footprint_bytes + cumulative_wire_bytes)
     across a multi-message session (Hutter Prize accounting principle).
 
-    Compares:
-      1. `raw_framed`: Uncoded framed packets (0 B model footprint).
-      2. `zlib_per_message`: Standard per-message zlib level-6 framed packets (0 B model footprint).
-      3. `ngram_zero_prior`: Cold-start Order-4 NGramContextModel (0 B serialized prior).
-      4. `ngram_prewarmed`: Corpus-warmed NGramContextModel (charged `model_footprint_bytes()`).
-      5. `ngram_pruned_m{min_count}`: Frequency-pruned NGramContextModel when `min_count > 1`.
-      6. `context_prewarmed`: Corpus-warmed Order-1 OnlineContextModel (charged 131,072 B).
-      7. Any custom `(name, model, explicit_footprint_override)` tuples in `extra_models`.
-
-    Returns:
-        Dictionary containing `message_count`, `total_raw_bytes`, and per-strategy
-        summaries with cumulative trajectories and `break_even_vs_raw` / `break_even_vs_zlib`.
+    Supports byte-level `PredictiveModel` and subword BPE `TokenPredictiveModel`
+    (`FLAG_TOKEN_STREAM`) instances in `extra_models`.
     """
     if coder not in CODERS:
         raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
     if not messages:
         raise ValueError("`messages` must contain at least one byte payload")
 
-    # Build candidate predictive strategies: (name, model, footprint_bytes)
-    strategies: List[Tuple[str, Optional[PredictiveModel], int]] = [
+    strategies: List[Tuple[str, Optional[Union[PredictiveModel, TokenPredictiveModel]], int]] = [
         ("raw_framed", None, 0),
         ("zlib_per_message", None, 0),
         ("ngram_zero_prior", NGramContextModel(), 0),
@@ -817,6 +808,7 @@ def benchmark_hutter_amortization(
         cum_wire: List[int] = []
         cum_total: List[int] = []
         running_wire = 0
+        is_tok_stream = model is not None and hasattr(model, "get_token_table")
 
         for idx, msg in enumerate(messages):
             if name == "raw_framed":
@@ -842,11 +834,14 @@ def benchmark_hutter_amortization(
                         model=model,
                         max_size=max_packet_size,
                         start_seq=idx * 1024,
+                        coder=coder,
+                        is_token_stream=is_tok_stream,
                     )
                 else:
                     pkts = fragment_payload(
                         msg,
                         max_payload_per_packet=max_packet_size,
+                        is_token_stream=is_tok_stream,
                         use_arithmetic_coding=True,
                         model=model,
                         reset_model_per_packet=reset_model_per_packet,
@@ -902,10 +897,14 @@ def benchmark_short_telemetry_frames(
     num_frames: int = 60,
     min_count: int = 2,
     coder: str = CODER_ARITHMETIC,
+    extra_models: Optional[
+        Sequence[Tuple[str, Union[PredictiveModel, TokenPredictiveModel], Optional[int]]]
+    ] = None,
 ) -> Dict[str, object]:
     """
     Generate realistic ~256-byte structured JSON telemetry frames and benchmark
-    Hutter total-cost amortization (pruned NGram vs. unpruned NGram vs. zlib_per_message).
+    Hutter total-cost amortization (pruned NGram vs. unpruned NGram vs. zlib_per_message,
+    plus any optional extra_models such as LLMTokenPredictiveModel).
     """
     prior_lines = [
         f'{{"node":"strat-{i % 4:02d}","seq":{1000 + i},"alt_m":{24100.0 + i * 3.5:.1f},'
@@ -936,8 +935,8 @@ def benchmark_short_telemetry_frames(
         prior_corpus=prior_corpus,
         coder=coder,
         min_count=min_count,
+        extra_models=extra_models,
     )
-
 
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
