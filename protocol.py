@@ -789,23 +789,14 @@ class Packet:
     def deserialize(
         cls,
         data: bytes,
-        compact: Optional[bool] = None,
+        compact: bool = False,
         decoded_length: Optional[int] = None,
     ) -> "Packet":
         """
         Deserialize and validate packet frame.
-        Auto-detects 2-byte compact LoRaWAN frames via `FLAG_COMPACT_HEADER` (`0x20`,
-        which is never set in `MAGIC_BYTES[0] == ord('L') == 0x4C`).
+        When `compact=True`, parses the 2-byte LoRaWAN header (`[flags, seq_low]`).
         """
-        if not data:
-            raise ValueError("Packet data is empty")
-
-        is_compact = (
-            bool(data[0] & FLAG_COMPACT_HEADER)
-            if compact is None
-            else compact
-        )
-        if is_compact:
+        if compact:
             if len(data) < COMPACT_HEADER_SIZE:
                 raise ValueError(
                     f"Compact packet too short ({len(data)} < {COMPACT_HEADER_SIZE})"
@@ -866,7 +857,6 @@ class Packet:
             is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
         )
 
-
 def fragment_payload(
     payload: bytes,
     max_payload_per_packet: int = DEFAULT_MAX_PACKET_SIZE,
@@ -878,7 +868,7 @@ def fragment_payload(
     keyframe_interval: int = 0,
     start_seq: int = 0,
     compact_lorawan: bool = False,
-    compress_before_fragment: bool = True,
+    compress_before_fragment: bool = False,
 ) -> List[Packet]:
     """
     Encode and fragment a payload into MTU-bounded Packet objects.
@@ -1168,7 +1158,7 @@ def simulate_packet_transfer(
     fec_nsym: int = 0,
     is_token_stream: bool = False,
     compact_lorawan: bool = False,
-    compress_before_fragment: bool = True,
+    compress_before_fragment: bool = False,
 ) -> Dict[str, Union[int, float, bool]]:
     """
     Simulates encoding, framing, optional Reed-Solomon FEC parity protection,
