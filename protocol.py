@@ -54,6 +54,7 @@ FLAG_STATE_RESET = 0x08       # Coder interval (and model state) resets on this 
 FLAG_RANS_CODED = 0x10        # Entropy-coded payload uses the rANS backend instead of arithmetic coder
 FLAG_COMPACT_HEADER = 0x20    # 2-byte LoRaWAN header (omits magic, uint32 seq/len, and CRC32)
 FLAG_STREAM_FRAGMENT = 0x40   # Compressed bitstream is split across multiple packets
+FLAG_CONTEXT_CARRYOVER = 0x80 # Advances rolling context only after proof/ACK confirmation
 
 # 32-bit integer arithmetic coding constants (Rissanen-Pasco renormalization)
 CODE_VALUE_BITS = 32
@@ -730,6 +731,7 @@ class Packet:
         is_rans: bool = False,
         compact_header: bool = False,
         is_stream_fragment: bool = False,
+        context_carryover: bool = False,
     ):
         """
         `is_arithmetic_coded` marks the payload as entropy-coded by a shared predictor.
@@ -748,6 +750,7 @@ class Packet:
         self.is_rans = is_rans
         self.compact_header = compact_header
         self.is_stream_fragment = is_stream_fragment
+        self.context_carryover = context_carryover
 
     @property
     def flags(self) -> int:
@@ -766,6 +769,8 @@ class Packet:
             f |= FLAG_COMPACT_HEADER
         if self.is_stream_fragment:
             f |= FLAG_STREAM_FRAGMENT
+        if self.context_carryover: 
+            f |= FLAG_CONTEXT_CARRYOVER
         return f
 
     @property
@@ -778,6 +783,7 @@ class Packet:
     def serialize(self, compact: Optional[bool] = None) -> bytes:
         """Serialize packet into binary frame (2-byte compact LoRaWAN or 18-byte standalone)."""
         use_compact = self.compact_header if compact is None else compact
+        context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER)
         if use_compact:
             flags = self.flags | FLAG_COMPACT_HEADER
             return COMPACT_HEADER_STRUCT.pack(flags, self.seq_num & 0xFF) + self.payload
@@ -825,7 +831,7 @@ class Packet:
                 compact_header=True,
                 is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
             )
-
+        context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER)
         min_len = HEADER_STRUCT.size + CRC_STRUCT.size
         if len(data) < min_len:
             raise ValueError(f"Packet data too short ({len(data)} < {min_len})")
@@ -1124,6 +1130,91 @@ def reassemble_packets(
     decoded_chunks = [decode_packet_payload(pkt, model=active_model) for pkt in sorted_pkts]
     return b"".join(decoded_chunks)
 
+
+class ContextCarryoverSession:
+    """
+    Maintains a bounded rolling context window synchronized by proof/ACK events.
+    Unacknowledged payload bytes remain staged until `confirm_ack(seq_num)` is called,
+    preventing sender/receiver drift when packets drop or fail verification.
+    """
+
+    def __init__(
+        self,
+        max_context_bytes: int = 4096,
+        encoder_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+        decoder_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+    ):
+        if max_context_bytes < 0:
+            raise ValueError("max_context_bytes must be non-negative")
+        self.max_context_bytes = max_context_bytes
+        self.encoder_model = encoder_model
+        self.decoder_model = decoder_model
+        self._committed_context = bytearray()
+        self._pending_by_seq: Dict[int, bytes] = {}
+        self.acked_seqs: List[int] = []
+
+    @property
+    def committed_context(self) -> bytes:
+        return bytes(self._committed_context)
+
+    def stage_transmission(self, seq_num: int, plaintext_bytes: bytes) -> None:
+        """Record outbound plaintext bytes awaiting delivery proof or link ACK."""
+        self._pending_by_seq[seq_num] = bytes(plaintext_bytes)
+
+    def _append_committed(self, data: bytes) -> None:
+        if not data or self.max_context_bytes == 0:
+            return
+        self._committed_context.extend(data)
+        overflow = len(self._committed_context) - self.max_context_bytes
+        if overflow > 0:
+            del self._committed_context[:overflow]
+
+    def _replay_model(
+        self,
+        model: Optional[Union[PredictiveModel, TokenPredictiveModel]],
+        context_bytes: bytes,
+    ) -> None:
+        if model is None:
+            return
+        model.reset()
+        if hasattr(model, "observe_bytes"):
+            model.observe_bytes(context_bytes)  # type: ignore[attr-defined]
+            return
+        for b in context_bytes:
+            model.observe(b)  # type: ignore[union-attr]
+
+    def confirm_ack(self, seq_num: int, confirmed_bytes: Optional[bytes] = None) -> bytes:
+        """
+        Commit staged bytes for `seq_num` upon proof/ACK receipt and synchronize
+        both encoder and decoder models to the updated rolling context.
+        """
+        staged = self._pending_by_seq.pop(seq_num, b"")
+        payload = staged if confirmed_bytes is None else bytes(confirmed_bytes)
+        self._append_committed(payload)
+        self.acked_seqs.append(seq_num)
+
+        snapshot = bytes(self._committed_context)
+        self._replay_model(self.encoder_model, snapshot)
+        self._replay_model(self.decoder_model, snapshot)
+        return snapshot
+
+    def reject_or_reset(self, seq_num: Optional[int] = None, clear_history: bool = False) -> bytes:
+        """
+        Discard unconfirmed bytes (for `seq_num` or all pending sequences) and
+        re-seed models from the last ACK-confirmed context (or empty if `clear_history=True`).
+        """
+        if seq_num is None:
+            self._pending_by_seq.clear()
+        else:
+            self._pending_by_seq.pop(seq_num, None)
+
+        if clear_history:
+            self._committed_context.clear()
+
+        snapshot = bytes(self._committed_context)
+        self._replay_model(self.encoder_model, snapshot)
+        self._replay_model(self.decoder_model, snapshot)
+        return snapshot
 
 class LossyWirelessChannel:
     """
