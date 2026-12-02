@@ -105,12 +105,14 @@ class _LLMSlotAndCarryoverMixin:
         slot_config: Optional[LlamaCppSlotConfig] = None,
         carryover_session: Optional[ContextCarryoverSession] = None,
         max_context_bytes: int = 4096,
+        strict_inorder: bool = False,
     ) -> None:
         self.slot_manager = slot_manager or KVCacheSlotManager(slot_config)
         self.carryover_session = carryover_session or ContextCarryoverSession(
             max_context_bytes=max_context_bytes,
             encoder_model=self,  # type: ignore[arg-type]
             decoder_model=self,  # type: ignore[arg-type]
+            strict_inorder=strict_inorder,
         )
         self._staged_bytes = bytearray()
 
@@ -165,6 +167,7 @@ class AckSynchronizedContextModel:
         session: Optional[ContextCarryoverSession] = None,
         slot_manager: Optional[KVCacheSlotManager] = None,
         max_context_bytes: int = 4096,
+        strict_inorder: bool = False,
     ) -> None:
         self._base_model = base_model
         self.slot_manager = slot_manager or KVCacheSlotManager()
@@ -172,6 +175,7 @@ class AckSynchronizedContextModel:
             max_context_bytes=max_context_bytes,
             encoder_model=base_model,
             decoder_model=base_model,
+            strict_inorder=strict_inorder,
         )
         self._staged_buffer = bytearray()
 
@@ -568,6 +572,7 @@ class LLMPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
         slot_config: Optional[LlamaCppSlotConfig] = None,
         carryover_session: Optional[ContextCarryoverSession] = None,
         max_context_bytes: int = 4096,
+        strict_inorder: bool = False,
     ):
         super().__init__(
             vocab_size=vocab_size,
@@ -585,6 +590,7 @@ class LLMPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
             slot_config=slot_config,
             carryover_session=carryover_session,
             max_context_bytes=max_context_bytes,
+            strict_inorder=strict_inorder,
         )
         self.client = client or NetworkLogitClient(
             host=host,
@@ -679,6 +685,7 @@ class LLMTokenPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
         slot_config: Optional[LlamaCppSlotConfig] = None,
         carryover_session: Optional[ContextCarryoverSession] = None,
         max_context_bytes: int = 4096,
+        strict_inorder: bool = False,
     ):
         super().__init__(
             vocab_size=vocab_size,
@@ -696,6 +703,7 @@ class LLMTokenPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
             slot_config=slot_config,
             carryover_session=carryover_session,
             max_context_bytes=max_context_bytes,
+            strict_inorder=strict_inorder,
         )
         self.client = client or NetworkLogitClient(
             host=host,

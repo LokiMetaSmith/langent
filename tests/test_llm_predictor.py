@@ -262,6 +262,114 @@ def test_context_carryover_out_of_order_ack_and_rollback():
     assert session.reject_or_reset() == b"base-pkt12;"
     assert session.confirm_ack(13) == b"base-pkt12;"
     assert enc_model.get_cdf() == dec_model.get_cdf()
+
+
+def test_context_carryover_strict_inorder_buffers_and_drains():
+    class _RecordingModel(AdaptiveByteModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.observed_symbols = []
+            self.reset_count = 0
+
+        def observe(self, symbol: int) -> None:
+            self.observed_symbols.append(symbol)
+            super().observe(symbol)
+
+        def reset(self) -> None:
+            self.reset_count += 1
+            super().reset()
+
+    enc_model = _RecordingModel()
+    dec_model = _RecordingModel()
+    session = ContextCarryoverSession(
+        max_context_bytes=64,
+        encoder_model=enc_model,
+        decoder_model=dec_model,
+        strict_inorder=True,
+    )
+
+    session.stage_transmission(1, b"first-")
+    session.stage_transmission(2, b"second-")
+    session.stage_transmission(3, b"third")
+
+    # Seq 3 ACK arrives before seq 1 and seq 2 -> buffered, not yet committed
+    assert session.confirm_ack(3) == b""
+    assert session.committed_context == b""
+    assert session.buffered_ack_seqs == [3]
+    assert session.acked_seqs == []
+    assert enc_model.get_cdf() == dec_model.get_cdf()
+
+    # Seq 1 commits immediately, but seq 2 is still pending -> seq 3 stays buffered
+    assert session.confirm_ack(1) == b"first-"
+    assert session.buffered_ack_seqs == [3]
+    assert session.acked_seqs == [1]
+    assert enc_model.get_cdf() == dec_model.get_cdf()
+
+    # Rolling back seq 2 unblocks seq 3 -> drains "third" into committed context
+    assert session.reject_or_reset(seq_num=2) == b"first-third"
+    assert session.buffered_ack_seqs == []
+    assert session.acked_seqs == [1, 3]
+    assert enc_model.get_cdf() == dec_model.get_cdf()
+
+
+def test_ack_synchronized_context_model_strict_inorder():
+    base = AdaptiveByteModel()
+    model = AckSynchronizedContextModel(
+        base_model=base,
+        max_context_bytes=64,
+        strict_inorder=True,
+    )
+
+    model.stage_packet(seq_num=1, plaintext_bytes=b"p1-")
+    model.stage_packet(seq_num=2, plaintext_bytes=b"p2-")
+    model.stage_packet(seq_num=3, plaintext_bytes=b"p3")
+
+    # Out-of-order ACK for seq 3 stays buffered while 1 and 2 are pending
+    assert model.on_ack(seq_num=3) == b""
+    assert model.session.committed_context == b""
+    assert model.session.buffered_ack_seqs == [3]
+
+    # Committing seq 1 appends "p1-" while seq 3 still waits on seq 2
+    assert model.on_ack(seq_num=1) == b"p1-"
+    assert model.session.buffered_ack_seqs == [3]
+
+    # Rolling back seq 2 drains buffered seq 3
+    assert model.on_nack(seq_num=2) == b"p1-p3"
+    assert model.session.buffered_ack_seqs == []
+    assert model.session.acked_seqs == [1, 3]
+
+
+def test_llm_predictors_expose_strict_inorder_carryover():
+    byte_client = _FakeLogitClient()
+    byte_model = LLMPredictiveModel(
+        client=byte_client,
+        max_context_bytes=64,
+        strict_inorder=True,
+    )
+    assert byte_model.carryover_session.strict_inorder is True
+
+    byte_model.stage_packet(1, b"hdr:")
+    byte_model.stage_packet(2, b"body")
+    assert byte_model.on_ack(2) == b""
+    assert byte_model.carryover_session.buffered_ack_seqs == [2]
+    assert byte_model.on_ack(1) == b"hdr:body"
+    assert byte_model.carryover_session.committed_context == b"hdr:body"
+
+    tok_client = _FakeLogitClient()
+    tok_model = LLMTokenPredictiveModel(
+        client=tok_client,
+        max_context_bytes=64,
+        strict_inorder=True,
+    )
+    assert tok_model.carryover_session.strict_inorder is True
+
+    tok_model.stage_packet(10, b"a-")
+    tok_model.stage_packet(11, b"b-")
+    assert tok_model.on_ack(11) == b""
+    assert tok_model.on_nack(10) == b"b-"
+    assert tok_model.carryover_session.committed_context == b"b-"
+
+
 def test_llm_predictive_model_over_localhost_port():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockLLMHandler)
     port = server.server_address[1]

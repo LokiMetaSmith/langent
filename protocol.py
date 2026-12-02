@@ -902,11 +902,13 @@ def fragment_payload(
     compact_lorawan: bool = False,
     compress_before_fragment: bool = False,
     fec_nsym: int = 0,
+    context_carryover: bool = False,
+    carryover_session: Optional["ContextCarryoverSession"] = None,
 ) -> List[Packet]:
     """
     Encode and fragment a payload into MTU-bounded Packet objects.
 
-    - `compress_before_fragment=True` (default): entropy-codes the full message once
+    - `compress_before_fragment=True`: entropy-codes the full message once
       before slicing into MTU wire fragments (`max_payload_per_packet - header_size`),
       eliminating per-fragment rANS/arithmetic flushes and cold-start entropy overhead.
     - `compress_before_fragment=False`: slices raw input into chunks first, coding
@@ -916,6 +918,8 @@ def fragment_payload(
       instead of the 18-byte standalone header.
     - `fec_nsym`: reserves Reed-Solomon parity bytes so FEC-encoded frames stay within
       `max_payload_per_packet`.
+    - `context_carryover=True`: sets `FLAG_CONTEXT_CARRYOVER` on each packet and, when
+      `carryover_session` is supplied, stages outbound plaintext bytes per sequence.
     """
     if coder not in CODERS:
         raise ValueError(f"Unknown coder '{coder}'; expected one of {CODERS}")
@@ -925,20 +929,22 @@ def fragment_payload(
     wire_budget = max(1, max_serialized_bytes - hdr_size)
 
     if not payload:
-        return [
-            Packet(
-                start_seq,
-                b"",
-                decoded_length=0,
-                is_last=True,
-                is_token_stream=is_token_stream,
-                is_arithmetic_coded=use_arithmetic_coding,
-                state_reset=True,
-                is_rans=use_rans,
-                compact_header=compact_lorawan,
-                is_stream_fragment=False,
-            )
-        ]
+        pkt = Packet(
+            start_seq,
+            b"",
+            decoded_length=0,
+            is_last=True,
+            is_token_stream=is_token_stream,
+            is_arithmetic_coded=use_arithmetic_coding,
+            state_reset=True,
+            is_rans=use_rans,
+            compact_header=compact_lorawan,
+            is_stream_fragment=False,
+            context_carryover=context_carryover,
+        )
+        if carryover_session is not None and context_carryover:
+            carryover_session.stage_transmission(start_seq, b"")
+        return [pkt]
 
     active_model: Union[PredictiveModel, TokenPredictiveModel] = (
         model if model is not None else AdaptiveByteModel()
@@ -970,9 +976,10 @@ def fragment_payload(
         for idx, wire_chunk in enumerate(chunks):
             is_first = idx == 0
             is_last = idx == total_frags - 1
+            seq_num = start_seq + idx
             packets.append(
                 Packet(
-                    seq_num=start_seq + idx,
+                    seq_num=seq_num,
                     payload=wire_chunk,
                     decoded_length=len(payload) if is_first else 0,
                     is_last=is_last,
@@ -982,8 +989,11 @@ def fragment_payload(
                     is_rans=use_rans,
                     compact_header=compact_lorawan,
                     is_stream_fragment=is_multi,
+                    context_carryover=context_carryover,
                 )
             )
+            if carryover_session is not None and context_carryover:
+                carryover_session.stage_transmission(seq_num, payload if is_first else b"")
         return packets
 
     # Per-chunk independent compression mode
@@ -1025,8 +1035,11 @@ def fragment_payload(
                 is_rans=use_rans,
                 compact_header=compact_lorawan,
                 is_stream_fragment=False,
+                context_carryover=context_carryover,
             )
         )
+        if carryover_session is not None and context_carryover:
+            carryover_session.stage_transmission(seq, raw_chunk)
         seq += 1
 
     return packets
@@ -1087,11 +1100,14 @@ def reassemble_packets(
     packets: List[Packet],
     model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
     decoded_length: Optional[int] = None,
+    carryover_session: Optional["ContextCarryoverSession"] = None,
+    auto_ack_carryover: bool = True,
 ) -> bytes:
     """
     Reassembles and decodes ordered packets into original payload bytes.
     Supports both stream-fragmented messages (`FLAG_STREAM_FRAGMENT`) and
-    per-packet independent chunks.
+    per-packet independent chunks, optionally synchronizing `FLAG_CONTEXT_CARRYOVER`
+    with `carryover_session`.
     """
     if not packets:
         return b""
@@ -1100,6 +1116,8 @@ def reassemble_packets(
 
     for i, pkt in enumerate(sorted_pkts):
         if pkt.seq_num != i:
+            if carryover_session is not None and pkt.context_carryover:
+                carryover_session.reject_or_reset(seq_num=i)
             raise ValueError(f"Missing packet sequence: expected #{i}, found #{pkt.seq_num}")
 
     active_model: Union[PredictiveModel, TokenPredictiveModel] = (
@@ -1110,25 +1128,62 @@ def reassemble_packets(
     if any(p.is_stream_fragment for p in sorted_pkts):
         first = sorted_pkts[0]
         if not sorted_pkts[-1].is_last:
+            if carryover_session is not None and first.context_carryover:
+                carryover_session.reject_or_reset(seq_num=sorted_pkts[-1].seq_num + 1)
             raise ValueError("Incomplete stream fragment sequence (missing final fragment)")
         combined_wire = b"".join(p.payload for p in sorted_pkts)
         target_len = first.decoded_length if decoded_length is None else decoded_length
-        return _decode_stream_bytes(
-            combined_wire,
-            decoded_length=target_len,
-            is_arithmetic_coded=first.is_arithmetic_coded,
-            is_token_stream=first.is_token_stream,
-            is_rans=first.is_rans,
-            state_reset=first.state_reset,
-            model=active_model,
-        )
+        try:
+            decoded = _decode_stream_bytes(
+                combined_wire,
+                decoded_length=target_len,
+                is_arithmetic_coded=first.is_arithmetic_coded,
+                is_token_stream=first.is_token_stream,
+                is_rans=first.is_rans,
+                state_reset=first.state_reset,
+                model=active_model,
+            )
+        except Exception:
+            if carryover_session is not None and first.context_carryover:
+                carryover_session.reject_or_reset(seq_num=first.seq_num)
+            raise
+        if (
+            carryover_session is not None
+            and auto_ack_carryover
+            and any(p.context_carryover for p in sorted_pkts)
+        ):
+            for idx, p in enumerate(sorted_pkts):
+                if p.context_carryover:
+                    carryover_session.confirm_ack(
+                        p.seq_num, confirmed_bytes=decoded if idx == 0 else b""
+                    )
+        return decoded
 
     if len(sorted_pkts) == 1 and decoded_length is not None:
-        return decode_packet_payload(
-            sorted_pkts[0], model=active_model, decoded_length=decoded_length
-        )
+        pkt = sorted_pkts[0]
+        try:
+            chunk = decode_packet_payload(
+                pkt, model=active_model, decoded_length=decoded_length
+            )
+        except Exception:
+            if carryover_session is not None and pkt.context_carryover:
+                carryover_session.reject_or_reset(seq_num=pkt.seq_num)
+            raise
+        if carryover_session is not None and auto_ack_carryover and pkt.context_carryover:
+            carryover_session.confirm_ack(pkt.seq_num, confirmed_bytes=chunk)
+        return chunk
 
-    decoded_chunks = [decode_packet_payload(pkt, model=active_model) for pkt in sorted_pkts]
+    decoded_chunks: List[bytes] = []
+    for pkt in sorted_pkts:
+        try:
+            chunk = decode_packet_payload(pkt, model=active_model)
+        except Exception:
+            if carryover_session is not None and pkt.context_carryover:
+                carryover_session.reject_or_reset(seq_num=pkt.seq_num)
+            raise
+        decoded_chunks.append(chunk)
+        if carryover_session is not None and auto_ack_carryover and pkt.context_carryover:
+            carryover_session.confirm_ack(pkt.seq_num, confirmed_bytes=chunk)
     return b"".join(decoded_chunks)
 
 
@@ -1144,19 +1199,26 @@ class ContextCarryoverSession:
         max_context_bytes: int = 4096,
         encoder_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
         decoder_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+        strict_inorder: bool = False,
     ):
         if max_context_bytes < 0:
             raise ValueError("max_context_bytes must be non-negative")
         self.max_context_bytes = max_context_bytes
         self.encoder_model = encoder_model
         self.decoder_model = decoder_model
+        self.strict_inorder = strict_inorder
         self._committed_context = bytearray()
         self._pending_by_seq: Dict[int, bytes] = {}
+        self._buffered_acks: Dict[int, bytes] = {}
         self.acked_seqs: List[int] = []
 
     @property
     def committed_context(self) -> bytes:
         return bytes(self._committed_context)
+
+    @property
+    def buffered_ack_seqs(self) -> List[int]:
+        return sorted(self._buffered_acks.keys())
 
     def stage_transmission(self, seq_num: int, plaintext_bytes: bytes) -> None:
         """Record outbound plaintext bytes awaiting delivery proof or link ACK."""
@@ -1184,20 +1246,55 @@ class ContextCarryoverSession:
         for b in context_bytes:
             model.observe(b)  # type: ignore[union-attr]
 
-    def confirm_ack(self, seq_num: int, confirmed_bytes: Optional[bytes] = None) -> bytes:
-        """
-        Commit staged bytes for `seq_num` upon proof/ACK receipt and synchronize
-        both encoder and decoder models to the updated rolling context.
-        """
-        staged = self._pending_by_seq.pop(seq_num, b"")
-        payload = staged if confirmed_bytes is None else bytes(confirmed_bytes)
-        self._append_committed(payload)
-        self.acked_seqs.append(seq_num)
-
+    def _sync_models(self) -> bytes:
         snapshot = bytes(self._committed_context)
         self._replay_model(self.encoder_model, snapshot)
         self._replay_model(self.decoder_model, snapshot)
         return snapshot
+
+    def _drain_ready_buffered_acks(self) -> bool:
+        """
+        Commit any buffered out-of-order ACKs that no longer have an earlier
+        pending sequence blocking them. Returns True if any bytes committed.
+        """
+        if not self._buffered_acks:
+            return False
+
+        min_pending = min(self._pending_by_seq) if self._pending_by_seq else None
+        ready_seqs = [
+            s
+            for s in sorted(self._buffered_acks.keys())
+            if min_pending is None or s < min_pending
+        ]
+        if not ready_seqs:
+            return False
+
+        for s in ready_seqs:
+            payload = self._buffered_acks.pop(s)
+            self._append_committed(payload)
+            self.acked_seqs.append(s)
+        return True
+
+    def confirm_ack(self, seq_num: int, confirmed_bytes: Optional[bytes] = None) -> bytes:
+        """
+        Commit staged bytes for `seq_num` upon proof/ACK receipt (or buffer until
+        earlier pending sequences resolve when `strict_inorder=True`), then
+        synchronize encoder and decoder models to the committed rolling context.
+        """
+        staged = self._pending_by_seq.pop(seq_num, b"")
+        self._buffered_acks.pop(seq_num, None)
+        payload = staged if confirmed_bytes is None else bytes(confirmed_bytes)
+
+        if self.strict_inorder and self._pending_by_seq:
+            earliest_pending = min(self._pending_by_seq)
+            if seq_num > earliest_pending:
+                self._buffered_acks[seq_num] = payload
+                return bytes(self._committed_context)
+
+        self._append_committed(payload)
+        self.acked_seqs.append(seq_num)
+        self._drain_ready_buffered_acks()
+        return self._sync_models()
 
     def reject_or_reset(self, seq_num: Optional[int] = None, clear_history: bool = False) -> bytes:
         """
@@ -1206,16 +1303,18 @@ class ContextCarryoverSession:
         """
         if seq_num is None:
             self._pending_by_seq.clear()
+            self._buffered_acks.clear()
         else:
             self._pending_by_seq.pop(seq_num, None)
+            self._buffered_acks.pop(seq_num, None)
 
         if clear_history:
             self._committed_context.clear()
+            self._buffered_acks.clear()
+        elif self.strict_inorder:
+            self._drain_ready_buffered_acks()
 
-        snapshot = bytes(self._committed_context)
-        self._replay_model(self.encoder_model, snapshot)
-        self._replay_model(self.decoder_model, snapshot)
-        return snapshot
+        return self._sync_models()
 
 class LossyWirelessChannel:
     """
