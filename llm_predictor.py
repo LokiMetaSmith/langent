@@ -651,7 +651,7 @@ class LLMPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
     def reset(self) -> None:
         self._staged_bytes.clear()
         self._history.clear()
-
+        self._cdf_cache.clear()
 
 class LLMTokenPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
     """
@@ -755,3 +755,4 @@ class LLMTokenPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
     def reset(self) -> None:
         self._staged_bytes.clear()
         self._history.clear()
+        self._table_cache.clear()
