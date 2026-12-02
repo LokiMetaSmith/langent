@@ -10,6 +10,7 @@ from unittest.mock import patch
 from llm_predictor import (
     LLMPredictiveModel,
     LLMTokenPredictiveModel,
+    NetworkLogitClient,
     quantize_logprobs_to_freqs,
     AckSynchronizedContextModel,
     KVCacheSlotManager,
@@ -27,6 +28,76 @@ from test_file_similarity import main
 
 _TELEMETRY_LINE = '{"node":"strat-01","status":"NOMINAL"}\n'
 
+class _FakeLogitClient(NetworkLogitClient):
+    """Deterministic stub client recording prompt queries without network I/O."""
+
+    def __init__(self) -> None:
+        super().__init__(host="127.0.0.1", port=8080, endpoint_path="/completion")
+        self.prompts = []
+
+    def fetch_top_token_logprobs(self, prompt: str):
+        self.prompts.append(prompt)
+        return {"a": -0.2, "b": -1.5}
+
+
+def test_llm_cdf_cache_clears_on_reset_during_carryover_ack_and_rollback():
+    client = _FakeLogitClient()
+    model = LLMPredictiveModel(client=client, max_context_bytes=32)
+    session = ContextCarryoverSession(
+        max_context_bytes=32,
+        encoder_model=model,
+        decoder_model=model,
+    )
+
+    # Warm _cdf_cache for initial context
+    model.observe(ord("x"))
+    _ = model.get_cdf()
+    assert len(model._cdf_cache) == 1
+    assert len(client.prompts) == 1
+
+    # Confirm ACK -> session resets model and replays committed context
+    session.stage_transmission(1, b"abc")
+    session.confirm_ack(1)
+    assert len(model._cdf_cache) == 0
+
+    # Re-query after ACK replay populates fresh cache entry
+    _ = model.get_cdf()
+    assert len(model._cdf_cache) == 1
+    assert len(client.prompts) == 2
+
+    # Rollback with clear_history=True -> resets model and clears _cdf_cache
+    session.reject_or_reset(clear_history=True)
+    assert len(model._cdf_cache) == 0
+
+
+def test_llm_token_table_cache_clears_on_reset_during_carryover_ack_and_rollback():
+    client = _FakeLogitClient()
+    model = LLMTokenPredictiveModel(client=client, max_context_bytes=32)
+    session = ContextCarryoverSession(
+        max_context_bytes=32,
+        encoder_model=model,
+        decoder_model=model,
+    )
+
+    # Warm _table_cache for initial context
+    model.observe_bytes(b"hdr:")
+    _ = model.get_token_table()
+    assert len(model._table_cache) == 1
+    assert len(client.prompts) == 1
+
+    # Confirm ACK -> session resets model and replays committed context
+    session.stage_transmission(2, b"pkt1")
+    session.confirm_ack(2)
+    assert len(model._table_cache) == 0
+
+    # Re-query after ACK replay populates fresh table cache entry
+    _ = model.get_token_table()
+    assert len(model._table_cache) == 1
+    assert len(client.prompts) == 2
+
+    # Rollback -> resets model and clears _table_cache
+    session.reject_or_reset(clear_history=True)
+    assert len(model._table_cache) == 0
 
 class _MockLLMHandler(BaseHTTPRequestHandler):
     """Simulates a deterministic local/remote LLM server returning next-token logprobs."""
