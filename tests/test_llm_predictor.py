@@ -5,17 +5,23 @@ Tests for llm_predictor.py - Network-port LLM PredictiveModel & TokenPredictiveM
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from llm_predictor import (
     LLMPredictiveModel,
     LLMTokenPredictiveModel,
     quantize_logprobs_to_freqs,
+    AckSynchronizedContextModel,
+    KVCacheSlotManager,
+    LlamaCppSlotConfig,
 )
 from protocol import (
     CODER_ARITHMETIC,
     CODER_RANS,
     MAX_FREQ,
     simulate_packet_transfer,
+    AdaptiveByteModel, 
+    ContextCarryoverSession,
 )
 from test_file_similarity import main
 
@@ -60,6 +66,82 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass  # Silence HTTP access logs during pytest
 
+
+def test_ack_synchronized_carryover_commits_and_rolls_back():
+    enc_base = AdaptiveByteModel()
+    dec_base = AdaptiveByteModel()
+    session = ContextCarryoverSession(
+        max_context_bytes=32,
+        encoder_model=enc_base,
+        decoder_model=dec_base,
+    )
+    model = AckSynchronizedContextModel(
+        base_model=enc_base,
+        session=session,
+        max_context_bytes=32,
+    )
+
+    frame1 = b'{"seq":1,"status":"NOMINAL"}\n'
+    model.observe_bytes(frame1)
+    model.stage_packet(seq_num=1)
+
+    # Un-ACKed packet does not commit to rolling context yet
+    assert session.committed_context == b""
+    assert model.on_ack(seq_num=1) == frame1
+    assert session.committed_context == frame1
+    assert enc_base.get_cdf() == dec_base.get_cdf()
+
+    # Failed/NACKed packet leaves committed context intact
+    frame2 = b'{"seq":2,"status":"DEGRADED"}\n'
+    model.stage_packet(seq_num=2, plaintext_bytes=frame2)
+    assert model.on_nack(seq_num=2, clear_history=False) == frame1
+    assert session.committed_context == frame1
+
+
+def test_kv_cache_slot_pinning_and_http_slot_erase():
+    erased_paths = []
+
+    class _SlotAwareLLMHandler(_MockLLMHandler):
+        def do_POST(self):
+            if self.path.startswith("/slots/") and "action=erase" in self.path:
+                erased_paths.append(self.path)
+                payload = b'{"id_slot": 4, "n_erase": 1}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            super().do_POST()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlotAwareLLMHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        slot_cfg = LlamaCppSlotConfig(
+            slot_id=4,
+            cache_prompt=True,
+            slots_base_url=f"http://127.0.0.1:{port}",
+        )
+        slot_mgr = KVCacheSlotManager(slot_cfg)
+        base = AdaptiveByteModel()
+        model = AckSynchronizedContextModel(base_model=base, slot_manager=slot_mgr)
+
+        req_payload = model.build_completion_request(
+            {"prompt": _TELEMETRY_LINE, "n_predict": 8, "temperature": 0.0}
+        )
+        assert req_payload["id_slot"] == 4
+        assert req_payload["cache_prompt"] is True
+
+        # Trigger reset with slot erase against the local HTTP handler
+        model.on_nack(clear_history=True, erase_slot=True)
+        assert slot_mgr.erase_count == 1
+        assert erased_paths == ["/slots/4?action=erase"]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 def test_quantize_logprobs_to_freqs_invariants():
     freqs = quantize_logprobs_to_freqs({65: -0.1, 66: -2.5, 67: -15.0})
