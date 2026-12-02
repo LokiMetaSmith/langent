@@ -222,6 +222,20 @@ def test_quantize_logprobs_to_freqs_invariants():
     assert freqs[65] > freqs[66] > freqs[67]
 
 def test_context_carryover_out_of_order_ack_and_rollback():
+    class _RecordingModel(AdaptiveByteModel):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.observed_symbols = []
+            self.reset_count = 0
+
+        def observe(self, symbol: int) -> None:
+            self.observed_symbols.append(symbol)
+            super().observe(symbol)
+
+        def reset(self) -> None:
+            self.reset_count += 1
+            super().reset()
+
     enc_model = _RecordingModel()
     dec_model = _RecordingModel()
     session = ContextCarryoverSession(
@@ -234,24 +248,20 @@ def test_context_carryover_out_of_order_ack_and_rollback():
     session.stage_transmission(11, b"lost!")
     session.stage_transmission(12, b"pkt12;")
 
-    # Commit seq 10 first, then ACK seq 12 out of order before seq 11 arrives/succeeds
     assert session.confirm_ack(10) == b"base-"
     assert session.confirm_ack(12) == b"base-pkt12;"
     assert session.acked_seqs == [10, 12]
     assert enc_model.get_cdf() == dec_model.get_cdf()
 
-    # Reject/drop seq 11 -> committed rolling context remains intact without "lost!"
     assert session.reject_or_reset(seq_num=11) == b"base-pkt12;"
     assert b"lost!" not in session.committed_context
     assert enc_model.get_cdf() == dec_model.get_cdf()
 
-    # Stage additional in-flight packets (13, 14) and roll back all pending sequences at once
     session.stage_transmission(13, b"pending13")
     session.stage_transmission(14, b"pending14")
     assert session.reject_or_reset() == b"base-pkt12;"
     assert session.confirm_ack(13) == b"base-pkt12;"
     assert enc_model.get_cdf() == dec_model.get_cdf()
-
 def test_llm_predictive_model_over_localhost_port():
     server = ThreadingHTTPServer(("127.0.0.1", 0), _MockLLMHandler)
     port = server.server_address[1]
