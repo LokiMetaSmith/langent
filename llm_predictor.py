@@ -6,19 +6,25 @@ OpenAI-compatible `/v1/completions` and `llama.cpp` `/completion` endpoints)
 and converts next-token logprobs into deterministic, bit-exact 16-bit integer
 CDFs—either byte-by-byte (`LLMPredictiveModel`) or as variable-length subword BPE
 tokens (`LLMTokenPredictiveModel` with `FLAG_TOKEN_STREAM`).
+
+Includes `llama.cpp` KV-cache slot pinning (`LlamaCppSlotConfig`, `KVCacheSlotManager`)
+and proof/ACK-synchronized rolling context carryover (`AckSynchronizedContextModel`).
 """
 
+from dataclasses import dataclass
 import json
 import math
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from protocol import (
     BasePredictiveModel,
+    ContextCarryoverSession,
     DEFAULT_MAX_TOTAL,
     DEFAULT_VOCAB_SIZE,
     MAX_FREQ,
+    PredictiveModel,
 )
 
 DEFAULT_LLM_HOST = "127.0.0.1"
@@ -35,6 +41,194 @@ _EXP2_FRAC_LUT: List[int] = [
 ]
 
 
+@dataclass
+class LlamaCppSlotConfig:
+    """Configuration for pinning LLM requests to a specific `llama.cpp` KV-cache slot."""
+
+    slot_id: int = 0
+    cache_prompt: bool = True
+    slots_base_url: Optional[str] = None
+    request_timeout_s: float = 5.0
+
+
+class KVCacheSlotManager:
+    """
+    Pins completion payloads to a dedicated `llama.cpp` KV-cache slot (`id_slot`,
+    `cache_prompt`) and invalidates/erases slot state on hard context resets.
+    """
+
+    def __init__(self, config: Optional[LlamaCppSlotConfig] = None) -> None:
+        self.config = config or LlamaCppSlotConfig()
+        self.pinned_prefix_hash: Optional[int] = None
+        self.erase_count: int = 0
+
+    def apply_slot_params(
+        self, payload: Dict[str, Any], prefix_bytes: bytes = b""
+    ) -> Dict[str, Any]:
+        """Inject `id_slot` and `cache_prompt` into a completion request payload."""
+        enriched = dict(payload)
+        enriched["id_slot"] = self.config.slot_id
+        enriched["cache_prompt"] = self.config.cache_prompt
+        if prefix_bytes:
+            self.pinned_prefix_hash = hash(prefix_bytes)
+        return enriched
+
+    def erase_slot(self) -> bool:
+        """
+        Clear local slot prefix state and optionally send
+        `POST /slots/{id_slot}?action=erase` when `slots_base_url` is configured.
+        """
+        self.pinned_prefix_hash = None
+        self.erase_count += 1
+        if not self.config.slots_base_url:
+            return True
+
+        url = (
+            f"{self.config.slots_base_url.rstrip('/')}"
+            f"/slots/{self.config.slot_id}?action=erase"
+        )
+        req = urllib.request.Request(url=url, data=b"{}", method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=self.config.request_timeout_s) as resp:
+                return 200 <= getattr(resp, "status", 200) < 300
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
+
+class _LLMSlotAndCarryoverMixin:
+    """Shared KV-cache slot pinning and proof/ACK carryover helpers for LLM predictors."""
+
+    def _init_slot_and_carryover(
+        self,
+        slot_manager: Optional[KVCacheSlotManager] = None,
+        slot_config: Optional[LlamaCppSlotConfig] = None,
+        carryover_session: Optional[ContextCarryoverSession] = None,
+        max_context_bytes: int = 4096,
+    ) -> None:
+        self.slot_manager = slot_manager or KVCacheSlotManager(slot_config)
+        self.carryover_session = carryover_session or ContextCarryoverSession(
+            max_context_bytes=max_context_bytes,
+            encoder_model=self,  # type: ignore[arg-type]
+            decoder_model=self,  # type: ignore[arg-type]
+        )
+        self._staged_bytes = bytearray()
+
+    def _pin_completion_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.slot_manager.apply_slot_params(
+            payload,
+            prefix_bytes=self.carryover_session.committed_context,
+        )
+
+    def _record_staged_byte(self, symbol: int) -> None:
+        self._staged_bytes.append(symbol & 0xFF)
+
+    def _record_staged_bytes(self, data: bytes) -> None:
+        self._staged_bytes.extend(data)
+
+    def stage_packet(self, seq_num: int, plaintext_bytes: Optional[bytes] = None) -> bytes:
+        """Stage outbound plaintext bytes for `seq_num` until proof/ACK confirmation."""
+        chunk = bytes(self._staged_bytes) if plaintext_bytes is None else bytes(plaintext_bytes)
+        self._staged_bytes.clear()
+        self.carryover_session.stage_transmission(seq_num, chunk)
+        return chunk
+
+    def on_ack(self, seq_num: int, confirmed_bytes: Optional[bytes] = None) -> bytes:
+        """Commit `seq_num` carryover bytes upon proof/ACK confirmation."""
+        return self.carryover_session.confirm_ack(seq_num, confirmed_bytes=confirmed_bytes)
+
+    def on_nack(
+        self,
+        seq_num: Optional[int] = None,
+        clear_history: bool = False,
+        erase_slot: bool = False,
+    ) -> bytes:
+        """Discard unconfirmed bytes and optionally erase the pinned llama.cpp KV slot."""
+        snapshot = self.carryover_session.reject_or_reset(
+            seq_num=seq_num,
+            clear_history=clear_history,
+        )
+        if erase_slot:
+            self.slot_manager.erase_slot()
+        return snapshot
+
+
+class AckSynchronizedContextModel:
+    """
+    Wraps a byte-level `PredictiveModel` with proof/ACK-synchronized rolling context
+    carryover and `KVCacheSlotManager` slot pinning.
+    """
+
+    def __init__(
+        self,
+        base_model: PredictiveModel,
+        session: Optional[ContextCarryoverSession] = None,
+        slot_manager: Optional[KVCacheSlotManager] = None,
+        max_context_bytes: int = 4096,
+    ) -> None:
+        self._base_model = base_model
+        self.slot_manager = slot_manager or KVCacheSlotManager()
+        self.session = session or ContextCarryoverSession(
+            max_context_bytes=max_context_bytes,
+            encoder_model=base_model,
+            decoder_model=base_model,
+        )
+        self._staged_buffer = bytearray()
+
+    @property
+    def vocab_size(self) -> int:
+        return self._base_model.vocab_size
+
+    def get_cdf(self) -> Sequence[int]:
+        return self._base_model.get_cdf()
+
+    def observe(self, symbol: int) -> None:
+        self._staged_buffer.append(symbol & 0xFF)
+        self._base_model.observe(symbol)
+
+    def observe_bytes(self, data: bytes) -> None:
+        self._staged_buffer.extend(data)
+        if hasattr(self._base_model, "observe_bytes"):
+            self._base_model.observe_bytes(data)  # type: ignore[attr-defined]
+            return
+        for b in data:
+            self._base_model.observe(b)
+
+    def stage_packet(self, seq_num: int, plaintext_bytes: Optional[bytes] = None) -> bytes:
+        """Stage outbound plaintext for `seq_num` until proof/ACK arrives."""
+        chunk = bytes(self._staged_buffer) if plaintext_bytes is None else bytes(plaintext_bytes)
+        self._staged_buffer.clear()
+        self.session.stage_transmission(seq_num, chunk)
+        return chunk
+
+    def build_completion_request(self, base_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach pinned KV-cache slot parameters and committed rolling context."""
+        return self.slot_manager.apply_slot_params(
+            base_payload,
+            prefix_bytes=self.session.committed_context,
+        )
+
+    def on_ack(self, seq_num: int, confirmed_bytes: Optional[bytes] = None) -> bytes:
+        """Commit rolling context carryover upon receiving proof/ACK for `seq_num`."""
+        return self.session.confirm_ack(seq_num, confirmed_bytes=confirmed_bytes)
+
+    def on_nack(
+        self,
+        seq_num: Optional[int] = None,
+        clear_history: bool = False,
+        erase_slot: bool = False,
+    ) -> bytes:
+        """Roll back un-ACKed context and optionally erase the pinned llama.cpp slot."""
+        snapshot = self.session.reject_or_reset(seq_num=seq_num, clear_history=clear_history)
+        if erase_slot:
+            self.slot_manager.erase_slot()
+        return snapshot
+
+    def reset(self) -> None:
+        self._staged_buffer.clear()
+        self._base_model.reset()
+
+
 def _fixed_exp_neg_millinats(delta_millinats: int) -> int:
     """
     Pure-integer approximation of round(65536 * exp(-delta_millinats / 1024)).
@@ -42,7 +236,6 @@ def _fixed_exp_neg_millinats(delta_millinats: int) -> int:
     """
     if delta_millinats <= 0:
         return 1 << 16
-    # Convert natural-log millinats to base-2 fixed-point (1024 units = 1 bit)
     scaled_bits = (delta_millinats << 10) // _LN2_MILLINATS
     whole_shifts = scaled_bits >> 10
     if whole_shifts >= 16:
@@ -85,7 +278,6 @@ def quantize_logprobs_to_freqs(
         sym: _fixed_exp_neg_millinats(max_lp - lp_q) for sym, lp_q in quantized.items()
     }
 
-    # Reserve 1 count per unseen symbol for Laplace lossless floor
     unseen_count = vocab_size - len(raw_weights)
     budget = max_total - unseen_count
     weight_sum = sum(raw_weights.values())
@@ -134,7 +326,6 @@ def quantize_token_logprobs(
             raw_weights.append(_fixed_exp_neg_millinats(max_lp - lp_q))
             seen.add(tok_bytes)
 
-    # Append all unseen single-byte fallbacks (0..255) for guaranteed lossless coverage
     fallback_count = 0
     for b in range(vocab_size):
         single = bytes([b])
@@ -163,7 +354,6 @@ def _split_utf8_prefix(history: bytes) -> Tuple[str, bytes]:
     if not history:
         return "", b""
 
-    # At most 3 trailing bytes can belong to an incomplete UTF-8 codepoint
     max_tail = min(3, len(history))
     for tail_len in range(max_tail + 1):
         prefix = history[:-tail_len] if tail_len > 0 else history
@@ -173,7 +363,6 @@ def _split_utf8_prefix(history: bytes) -> Tuple[str, bytes]:
         except UnicodeDecodeError:
             continue
 
-    # Non-UTF8 arbitrary binary stream fallback
     return history.decode("latin-1"), b""
 
 
@@ -181,7 +370,7 @@ class NetworkLogitClient:
     """
     Lightweight HTTP client querying a local or remote LLM server port for
     next-token logprobs. Supports OpenAI-compatible `/v1/completions` and
-    `llama.cpp` `/completion` JSON schemas.
+    `llama.cpp` `/completion` JSON schemas with KV-cache slot pinning.
     """
 
     def __init__(
@@ -193,6 +382,8 @@ class NetworkLogitClient:
         api_key: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT_SEC,
         endpoint_path: str = "/v1/completions",
+        slot_manager: Optional[KVCacheSlotManager] = None,
+        slot_config: Optional[LlamaCppSlotConfig] = None,
     ):
         self.host = host
         self.port = port
@@ -200,7 +391,10 @@ class NetworkLogitClient:
         self.top_k = top_k
         self.api_key = api_key
         self.timeout = timeout
-        self.endpoint_path = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
+        self.endpoint_path = (
+            endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
+        )
+        self.slot_manager = slot_manager or KVCacheSlotManager(slot_config)
 
     @property
     def url(self) -> str:
@@ -247,7 +441,7 @@ class NetworkLogitClient:
         resolved_model = self._resolve_model_name()
 
         if self.endpoint_path == "/completion":
-            payload = {
+            payload: Dict[str, Any] = {
                 "model": resolved_model,
                 "prompt": prompt,
                 "n_predict": 1,
@@ -263,6 +457,10 @@ class NetworkLogitClient:
                 "temperature": 0.0,
                 "logprobs": self.top_k,
             }
+
+        payload = self.slot_manager.apply_slot_params(
+            payload, prefix_bytes=prompt.encode("utf-8", errors="replace")
+        )
 
         headers = {"Content-Type": "application/json"}
         if self.api_key:
@@ -315,12 +513,15 @@ class NetworkLogitClient:
 
     @classmethod
     def _parse_response(cls, body: dict) -> Dict[str, float]:
-        # 1. OpenAI-compatible `/v1/completions` response
         choices = body.get("choices")
         if choices and isinstance(choices, list) and isinstance(choices[0], dict):
             logprobs_obj = choices[0].get("logprobs") or {}
             content_list = logprobs_obj.get("content")
-            if content_list and isinstance(content_list, list) and isinstance(content_list[0], dict):
+            if (
+                content_list
+                and isinstance(content_list, list)
+                and isinstance(content_list[0], dict)
+            ):
                 parsed = cls._extract_entries(content_list[0].get("top_logprobs") or [])
                 if parsed:
                     return parsed
@@ -331,24 +532,21 @@ class NetworkLogitClient:
                     for tok, lp in top_list[0].items()
                 }
 
-        # 2. `llama.cpp` native `/completion` response (`completion_probabilities`)
         comp_probs = body.get("completion_probabilities")
         if comp_probs and isinstance(comp_probs, list) and isinstance(comp_probs[0], dict):
-            entries = comp_probs[0].get("top_logprobs") or comp_probs[0].get("probs") or []
+            entries = (
+                comp_probs[0].get("top_logprobs") or comp_probs[0].get("probs") or []
+            )
             return cls._extract_entries(entries)
 
         return {}
 
 
-class LLMPredictiveModel(BasePredictiveModel):
+class LLMPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
     """
     Deterministic byte-level `PredictiveModel` backed by a local or remote LLM
-    server listening on `host:port`.
-
-    Both sender and receiver point `LLMPredictiveModel` at identically configured
-    endpoints (same model weights, `temperature=0`, `top_k`, and `context_window`).
-    At each byte step, candidate next-token logprobs are projected onto the next
-    byte (`0..255`) and quantized into a bit-exact integer CDF.
+    server listening on `host:port`, with KV-cache slot pinning and ACK-gated
+    rolling context carryover.
     """
 
     def __init__(
@@ -366,6 +564,10 @@ class LLMPredictiveModel(BasePredictiveModel):
         vocab_size: int = DEFAULT_VOCAB_SIZE,
         max_total: int = MAX_FREQ,
         client: Optional[NetworkLogitClient] = None,
+        slot_manager: Optional[KVCacheSlotManager] = None,
+        slot_config: Optional[LlamaCppSlotConfig] = None,
+        carryover_session: Optional[ContextCarryoverSession] = None,
+        max_context_bytes: int = 4096,
     ):
         super().__init__(
             vocab_size=vocab_size,
@@ -378,6 +580,12 @@ class LLMPredictiveModel(BasePredictiveModel):
         self._footprint_bytes = footprint_bytes
         self._history = bytearray()
         self._cdf_cache: Dict[bytes, List[int]] = {}
+        self._init_slot_and_carryover(
+            slot_manager=slot_manager,
+            slot_config=slot_config,
+            carryover_session=carryover_session,
+            max_context_bytes=max_context_bytes,
+        )
         self.client = client or NetworkLogitClient(
             host=host,
             port=port,
@@ -386,6 +594,7 @@ class LLMPredictiveModel(BasePredictiveModel):
             api_key=api_key,
             timeout=timeout,
             endpoint_path=endpoint_path,
+            slot_manager=self.slot_manager,
         )
 
     def model_footprint_bytes(self) -> int:
@@ -408,7 +617,6 @@ class LLMPredictiveModel(BasePredictiveModel):
             if tail_len > 0 and not tok_bytes.startswith(utf8_tail):
                 continue
             next_byte = tok_bytes[tail_len]
-            # Keep strongest logprob mass for colliding prefixes (deterministic max-pool)
             if next_byte not in byte_lps or lp > byte_lps[next_byte]:
                 byte_lps[next_byte] = lp
 
@@ -429,29 +637,27 @@ class LLMPredictiveModel(BasePredictiveModel):
         )
         cdf = self._freqs_to_cdf(freqs)
 
-        # Bound cache size while keeping intra-packet context lookups fast
         if len(self._cdf_cache) >= 4096:
             self._cdf_cache.clear()
         self._cdf_cache[ctx_key] = cdf
         return cdf
 
     def observe(self, symbol: int) -> None:
+        self._record_staged_byte(symbol)
         self._history.append(symbol)
         if len(self._history) > self._context_window:
             del self._history[0]
 
     def reset(self) -> None:
+        self._staged_bytes.clear()
         self._history.clear()
 
 
-class LLMTokenPredictiveModel(BasePredictiveModel):
+class LLMTokenPredictiveModel(BasePredictiveModel, _LLMSlotAndCarryoverMixin):
     """
     Subword BPE token-level `TokenPredictiveModel` backed by a local or remote LLM
-    network port (`FLAG_TOKEN_STREAM`).
-
-    Compresses entire multi-byte tokens in a single HTTP logit query instead of
-    querying once per byte, dramatically reducing network round-trips and pushing
-    structured text/JSON below 2 bits/byte.
+    network port (`FLAG_TOKEN_STREAM`), with KV-cache slot pinning and ACK-gated
+    rolling context carryover.
     """
 
     def __init__(
@@ -469,6 +675,10 @@ class LLMTokenPredictiveModel(BasePredictiveModel):
         vocab_size: int = DEFAULT_VOCAB_SIZE,
         max_total: int = MAX_FREQ,
         client: Optional[NetworkLogitClient] = None,
+        slot_manager: Optional[KVCacheSlotManager] = None,
+        slot_config: Optional[LlamaCppSlotConfig] = None,
+        carryover_session: Optional[ContextCarryoverSession] = None,
+        max_context_bytes: int = 4096,
     ):
         super().__init__(
             vocab_size=vocab_size,
@@ -481,6 +691,12 @@ class LLMTokenPredictiveModel(BasePredictiveModel):
         self._footprint_bytes = footprint_bytes
         self._history = bytearray()
         self._table_cache: Dict[bytes, Tuple[List[bytes], List[int]]] = {}
+        self._init_slot_and_carryover(
+            slot_manager=slot_manager,
+            slot_config=slot_config,
+            carryover_session=carryover_session,
+            max_context_bytes=max_context_bytes,
+        )
         self.client = client or NetworkLogitClient(
             host=host,
             port=port,
@@ -489,6 +705,7 @@ class LLMTokenPredictiveModel(BasePredictiveModel):
             api_key=api_key,
             timeout=timeout,
             endpoint_path=endpoint_path,
+            slot_manager=self.slot_manager,
         )
 
     def model_footprint_bytes(self) -> int:
@@ -524,14 +741,17 @@ class LLMTokenPredictiveModel(BasePredictiveModel):
         return cdf
 
     def observe(self, symbol: int) -> None:
+        self._record_staged_byte(symbol)
         self._history.append(symbol)
         if len(self._history) > self._context_window:
             del self._history[0]
 
     def observe_bytes(self, token_bytes: bytes) -> None:
+        self._record_staged_bytes(token_bytes)
         self._history.extend(token_bytes)
         if len(self._history) > self._context_window:
             del self._history[: len(self._history) - self._context_window]
 
     def reset(self) -> None:
+        self._staged_bytes.clear()
         self._history.clear()
