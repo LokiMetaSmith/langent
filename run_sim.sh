@@ -11,6 +11,7 @@ LLM_HOST="${LLM_HOST:-127.0.0.1}"
 LLM_PORT="${LLM_PORT:-8080}"
 LLM_MODEL="${LLM_MODEL:-Qwen3.5-9B-Q4_K_M}"
 LLM_ENDPOINT="${LLM_ENDPOINT:-/completion}"
+LLM_STEP_TIMEOUT="${LLM_STEP_TIMEOUT:-120}"
 
 LORA_REGION="${LORA_REGION:-US915}"
 LORA_DR="${LORA_DR:-1}"
@@ -21,6 +22,14 @@ cleanup() {
   rm -rf "$EMBED_TMP_DIR"
 }
 trap cleanup EXIT
+
+run_llm_cmd() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --foreground "$LLM_STEP_TIMEOUT" "$@"
+  else
+    "$@"
+  fi
+}
 
 echo "============================================================"
 echo "1. Running Langent Test Suite (pytest)"
@@ -33,14 +42,13 @@ echo "1b. Exporting & Compiling C99 Embedded Bundle"
 echo "============================================================"
 "$PYTHON_BIN" -c "
 from pathlib import Path
-from simulation import NGramContextModel
 from export_embedded import export_embedded_bundle
 
 corpus = Path('README.md').read_bytes()
-model = NGramContextModel.from_corpus(corpus, min_count=2)
 written = export_embedded_bundle(
-    Path('$EMBED_TMP_DIR'),
-    model=model,
+    output_dir=Path('$EMBED_TMP_DIR'),
+    prior_corpus=corpus,
+    min_count=2,
     symbol_prefix='LANGENT_NGRAM',
 )
 assert len(written) == 4, f'Expected 4 generated files, got {len(written)}'
@@ -115,13 +123,13 @@ echo "4. Running Live Local LLM Predictor & LoRaWAN DR1 Benchmarks"
 echo "============================================================"
 if "$PYTHON_BIN" -c "import socket; s=socket.create_connection(('${LLM_HOST}', ${LLM_PORT}), timeout=1.0); s.close()" 2>/dev/null; then
   echo "--- [L] LLM Subword Token Stream Channel Simulation (README.md) ---"
-  "$PYTHON_BIN" test_file_similarity.py channel -t README.md --model llm --token-stream \
+  run_llm_cmd "$PYTHON_BIN" test_file_similarity.py channel -t README.md --model llm --token-stream \
     --llm-host "$LLM_HOST" --llm-port "$LLM_PORT" --llm-model "$LLM_MODEL" \
     --llm-endpoint "$LLM_ENDPOINT" --coder rans
 
   echo ""
   echo "--- [M] LoRaWAN US915 DR1 (53 B MTU) Schema-Primed Subword LLM Amortization + SX1262 Profile ---"
-  "$PYTHON_BIN" test_file_similarity.py amortize --telemetry-frames --repeats 10 --min-count 2 \
+  run_llm_cmd "$PYTHON_BIN" test_file_similarity.py amortize --telemetry-frames --repeats 10 --min-count 2 \
     --max-packet-size 53 --compact-lorawan \
     --include-llm --llm-host "$LLM_HOST" --llm-port "$LLM_PORT" --llm-model "$LLM_MODEL" \
     --llm-endpoint "$LLM_ENDPOINT" --coder rans \
