@@ -783,7 +783,6 @@ class Packet:
     def serialize(self, compact: Optional[bool] = None) -> bytes:
         """Serialize packet into binary frame (2-byte compact LoRaWAN or 18-byte standalone)."""
         use_compact = self.compact_header if compact is None else compact
-        context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER)
         if use_compact:
             flags = self.flags | FLAG_COMPACT_HEADER
             return COMPACT_HEADER_STRUCT.pack(flags, self.seq_num & 0xFF) + self.payload
@@ -830,8 +829,9 @@ class Packet:
                 is_rans=bool(flags & FLAG_RANS_CODED),
                 compact_header=True,
                 is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
+                context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER),
             )
-        context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER)
+
         min_len = HEADER_STRUCT.size + CRC_STRUCT.size
         if len(data) < min_len:
             raise ValueError(f"Packet data too short ({len(data)} < {min_len})")
@@ -870,6 +870,7 @@ class Packet:
             is_rans=bool(flags & FLAG_RANS_CODED),
             compact_header=False,
             is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
+            context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER),
         )
         
 def _max_frame_bytes_for_fec(max_wire_bytes: int, fec_nsym: int) -> int:
