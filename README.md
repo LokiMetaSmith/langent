@@ -199,7 +199,8 @@ To test city-scale behavior without instantiating 1M Python objects, `simulate_u
 - `simulation.py` — End-to-end simulation harness measuring bits-per-byte compression, compute latency, and total system footprint (compressed payload + model size).
 - `bench_lorawan_dr1.py` — Standalone benchmark verifying single-packet 53-byte LoRaWAN US915 DR1 delivery and round-trip reconstruction.
 - `test_file_similarity.py` — CLI toolkit for structural overlap, lossy channel simulation, and Hutter amortization benchmarks.
-- `tests/` — Automated pytest suite (`test_ablation_performance.py`, `test_cdc.py`, `test_fec.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_shard_chain.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
+- `experimental/esp32_sdr/` — Unofficial, benchtop/experimental C11 bridge (`langent_sdr_bridge.h` + `README.md`) pairing `<= 53 B` DR1 Langent frames with an ESP32-S3 SDR modem/PHY task (e.g., `esp-sdr-zephyr`) via `<stdatomic.h>` SPSC rings and a sliding-window RX slicer (not for certified/productive RF use).
+- `tests/` — Automated pytest suite (`test_ablation_performance.py`, `test_cdc.py`, `test_fec.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_sdr_loopback_rans_fec.py`, `test_shard_chain.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
 
 ---
 
