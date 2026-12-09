@@ -1242,6 +1242,182 @@ def simulate_shard_chain(
     }
 
 
+def simulate_urban_million_nodes(
+    num_nodes: int = 1_000_000,
+    num_gateways: int = 250,
+    channels_per_gateway: int = 8,
+    window_s: float = 60.0,
+    p_emit_langent: float = 0.05,
+    partial_reduce_fanin: int = 1,
+    fec_nsym: int = 4,
+    region: str = "US915",
+    dr: int = 1,
+    capture_margin_db: float = 6.0,
+    shadowing_sigma_db: float = 8.0,
+    seed: int = 42,
+) -> Dict[str, object]:
+    """
+    Evaluate theoretical performance of N = 1,000,000 LoRaWAN nodes in a dense
+    urban city by combining:
+      1) Exact Langent frame sizing & SX1262 ToA/energy micro-kernel
+      2) Spatial gateway-cell Aloha + log-normal capture + RS FEC collision model
+      3) ShardSyncManager convergence under the resulting empirical drop rate
+    """
+    import json as _json
+    from shard_sync import (
+        CMP_GT,
+        ComputeRecord,
+        OP_MAP_FILTER,
+        SUPPRESS_NOOP,
+        ShardSyncEncoder,
+        encode_compute_record,
+    )
+
+    if num_nodes < 1 or num_gateways < 1 or channels_per_gateway < 1:
+        raise ValueError("num_nodes, num_gateways, and channels_per_gateway must be >= 1")
+    if partial_reduce_fanin < 1:
+        raise ValueError("partial_reduce_fanin must be >= 1")
+
+    rng = random.Random(seed)
+
+    # 1. Exact packet sizing & RF profiling
+    enc = ShardSyncEncoder(tag_bits=16, fec_nsym=fec_nsym, max_packet_size=53)
+    rec = ComputeRecord(
+        op_kind=OP_MAP_FILTER,
+        flags=SUPPRESS_NOOP,
+        ttl=2,
+        out_shard=0,
+        job_id=101,
+        field_id=1,
+        cmp_op=CMP_GT,
+        threshold_i32=180,
+        value_i32=224,
+    )
+    langent_frame, _ = enc.encode_delta(1, encode_compute_record(rec))
+    raw_frame = _json.dumps(
+        {"node": "n-000001", "job": 101, "seq": 1, "wind_gust_mps": 22.4, "temp_c": 14.2},
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    rf_langent = profile_lorawan_transmission([len(langent_frame)], region=region, dr=dr)
+    rf_raw = profile_lorawan_transmission([len(raw_frame)], region=region, dr=dr)
+
+    toa_langent_s = float(rf_langent["total_time_on_air_ms"]) / 1000.0
+    toa_raw_s = float(rf_raw["total_time_on_air_ms"]) / 1000.0
+    energy_langent_mj = float(rf_langent["total_energy_mj"])
+    energy_raw_mj = float(rf_raw["total_energy_mj"])
+
+    nodes_per_cell = max(1, num_nodes // num_gateways)
+
+    def _eval_cell(
+        p_emit: float,
+        toa_s: float,
+        frame_bytes: int,
+        fec_repair_bytes: int,
+    ) -> Dict[str, float]:
+        # Analytical offered load G per gateway-channel
+        tx_count_cell = sum(1 for _ in range(nodes_per_cell) if rng.random() < p_emit)
+        offered_g = (tx_count_cell * toa_s) / (window_s * channels_per_gateway)
+        p_aloha = math.exp(-2.0 * offered_g)
+
+        # Monte Carlo cell collision + capture + RS FEC
+        per_chan: List[List[Tuple[float, float, float]]] = [[] for _ in range(channels_per_gateway)]
+        for _ in range(tx_count_cell):
+            t_start = rng.uniform(0.0, window_s)
+            ch = rng.randrange(channels_per_gateway)
+            pwr_dbm = -95.0 + rng.gauss(0.0, shadowing_sigma_db)
+            per_chan[ch].append((t_start, t_start + toa_s, pwr_dbm))
+
+        succeeded = 0
+        fec_saved = 0
+        max_repair_frac = (fec_repair_bytes / frame_bytes) if frame_bytes > 0 else 0.0
+
+        for events in per_chan:
+            events.sort(key=lambda e: e[0])
+            n_ev = len(events)
+            for idx in range(n_ev):
+                t0, t1, pwr = events[idx]
+                max_interf_pwr = -999.0
+                max_overlap_frac = 0.0
+                # Check neighbors whose intervals can overlap [t0, t1]
+                j = idx - 1
+                while j >= 0 and events[j][1] > t0:
+                    ov = min(t1, events[j][1]) - max(t0, events[j][0])
+                    max_overlap_frac = max(max_overlap_frac, ov / toa_s)
+                    max_interf_pwr = max(max_interf_pwr, events[j][2])
+                    j -= 1
+                j = idx + 1
+                while j < n_ev and events[j][0] < t1:
+                    ov = min(t1, events[j][1]) - max(t0, events[j][0])
+                    max_overlap_frac = max(max_overlap_frac, ov / toa_s)
+                    max_interf_pwr = max(max_interf_pwr, events[j][2])
+                    j += 1
+
+                if max_interf_pwr < -900.0:
+                    succeeded += 1
+                elif (pwr - max_interf_pwr) >= capture_margin_db:
+                    succeeded += 1
+                elif max_repair_frac > 0.0 and max_overlap_frac <= max_repair_frac:
+                    succeeded += 1
+                    fec_saved += 1
+
+        p_succ_mc = (succeeded / tx_count_cell) if tx_count_cell > 0 else 1.0
+        goodput_city = p_succ_mc * (num_nodes * p_emit)
+        return {
+            "tx_per_cell": float(tx_count_cell),
+            "offered_load_G": round(offered_g, 4),
+            "aloha_success_prob": round(p_aloha, 4),
+            "capture_fec_success_prob": round(p_succ_mc, 4),
+            "drop_rate": round(1.0 - p_succ_mc, 4),
+            "fec_saved_in_cell": float(fec_saved),
+            "city_total_tx_packets": round(num_nodes * p_emit, 1),
+            "city_delivered_packets": round(goodput_city, 1),
+        }
+
+    effective_p_langent = p_emit_langent / partial_reduce_fanin
+    raw_cell = _eval_cell(1.0, toa_raw_s, len(raw_frame), 0)
+    langent_cell = _eval_cell(effective_p_langent, toa_langent_s, len(langent_frame), fec_nsym // 2)
+
+    # 3. Feed empirical Langent drop rate into ShardSyncManager convergence check
+    sync_sim = simulate_shard_chain(
+        num_frames=32,
+        shard_count=4,
+        tag_bits=16,
+        anchor_interval=8,
+        reorder_window=4,
+        fec_nsym=fec_nsym,
+        max_packet_size=53,
+        drop_rate=langent_cell["drop_rate"],
+        corruption_rate=0.0,
+        seed=seed,
+    )
+
+    city_energy_raw_j = (num_nodes * energy_raw_mj) / 1000.0
+    city_energy_langent_j = (num_nodes * effective_p_langent * energy_langent_mj) / 1000.0
+
+    return {
+        "num_nodes": num_nodes,
+        "num_gateways": num_gateways,
+        "channels_per_gateway": channels_per_gateway,
+        "window_s": window_s,
+        "straight_lorawan": {
+            "frame_bytes": len(raw_frame),
+            "mtu_exceeded": rf_raw["any_mtu_exceeded"],
+            "toa_ms": round(toa_raw_s * 1000.0, 2),
+            "city_energy_j": round(city_energy_raw_j, 2),
+            **raw_cell,
+        },
+        "langent": {
+            "frame_bytes": len(langent_frame),
+            "mtu_exceeded": rf_langent["any_mtu_exceeded"],
+            "toa_ms": round(toa_langent_s * 1000.0, 2),
+            "city_energy_j": round(city_energy_langent_j, 2),
+            **langent_cell,
+        },
+        "shard_sync_convergence": sync_sim["outcomes"],
+    }
+
+
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
     structured_sample = (

@@ -163,6 +163,29 @@ Simulating a 20-sample UAV micro-climate sweep (`18` nominal readings + `2` wind
 
 *Trade-off:* On a single isolated frame with no suppression, aggregation, or shared prior, Langent's `7–9 B` sharded header + `4 B` RS FEC adds framing overhead vs. raw LoRaWAN (`0 B` app header); across multi-sample sweeps, predictive compression + sparse suppression + in-network reduce yield order-of-magnitude airtime and energy savings alongside 2-byte RF error repair and cryptographic state lineage.
 
+### D. Million-Node Dense Urban Simulation (`N = 1,000,000`)
+To test city-scale behavior without instantiating 1M Python objects, `simulate_urban_million_nodes(...)` in `simulation.py` combines:
+1. **Exact Packet & SX1262 ToA Micro-Kernel:** Measures `FRMPayload` size and `ToA` at `US915 DR1` (`SF9 / 125 kHz`).
+2. **Spatial Gateway-Cell Aloha + Log-Normal Capture + RS FEC Model:** Models `1,000,000` nodes across `250` gateways (`8` channels/gateway, `60 s` window, $\sigma = 8\text{ dB}$ urban shadowing, `6 dB` capture margin, `fec_nsym=4` partial-collision repair).
+3. **`ShardSyncManager` Convergence Check:** Feeds the empirical urban collision drop rate into `simulate_shard_chain(...)` to verify state convergence.
+
+| Metric (`N = 1,000,000`, `250` GWs, `8` Ch/GW) | Straight LoRaWAN (Raw JSON) | Langent (`30 B`, `5%` Sparse Filter + RS FEC `4 B`) |
+| :--- | :--- | :--- |
+| **Frame Size / DR1 `53 B` MTU** | `72 B` (`mtu_exceeded=True`) | `30 B` (`mtu_exceeded=False`) |
+| **Time-on-Air (`SF9 / 125 kHz`)** | `492.54 ms` | `287.74 ms` |
+| **Offered Channel Load ($G$)** | `4.1045` | `0.1229` (**33.4x lower**) |
+| **Pure Aloha Success Prob** | `0.0003` (`0.03%`) | `0.7821` (`78.21%`) |
+| **Capture (`6 dB`) + FEC Delivery** | `0.0335` (**3.35%**, `96.65%` drop) | `0.8390` (**83.90%**) |
+| **City-Wide TX Energy** | `180,418.9 J` | `5,270.03 J` (**97.1% reduction**) |
+| **City Delivered Packets** | `33,500` / `1,000,000` | `41,951.2` / `50,000` anomaly hits |
+
+### E. Node vs. Relay vs. Gateway Roles
+| Role | Radio Hardware | Langent State & Compute Scope |
+| :--- | :--- | :--- |
+| **Normal Node** (e.g., drone, field sensor) | **Single-channel** half-duplex transceiver (e.g., SX1262); 1 channel & 1 SF at a time, battery/dwell-time constrained. | Holds only its own shard(s) and a lightweight model (`AdaptiveByteModel` or pruned n-gram); evaluates `MAP_FILTER` / `CA_EDGE_UPDATE`, suppresses nominal readings (`0 B`), and emits chained `<= 53 B` frames. |
+| **Relay Node** (e.g., elevated weather station) | Single-channel solar/battery transceiver. | Temporarily caches 1-hop neighbor shards, repairs RF errors via `fec_decode_frame`, verifies `prev_tail -> curr_tail`, decrements `TTL`, and optionally folds `PARTIAL_REDUCE` summaries. |
+| **Gateway** (e.g., tower/rooftop concentrator) | **Multi-channel, multi-SF concentrator** (e.g., SX1302); listens on **8+ channels simultaneously** with IP/cellular/satellite backhaul. | Tracks up to all `4096` `ShardID`s in its RF cell, persists `epoch_64` histories, broadcasts authoritative `DType == 1` Sync Anchors, and aggregates `PARTIAL_REDUCE` results onto backhaul. |
+
 ---
 
 ## 6. Repository Structure
@@ -176,7 +199,7 @@ Simulating a 20-sample UAV micro-climate sweep (`18` nominal readings + `2` wind
 - `simulation.py` — End-to-end simulation harness measuring bits-per-byte compression, compute latency, and total system footprint (compressed payload + model size).
 - `bench_lorawan_dr1.py` — Standalone benchmark verifying single-packet 53-byte LoRaWAN US915 DR1 delivery and round-trip reconstruction.
 - `test_file_similarity.py` — CLI toolkit for structural overlap, lossy channel simulation, and Hutter amortization benchmarks.
-- `tests/` — Automated pytest suite (`test_cdc.py`, `test_fec.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_shard_chain.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
+- `tests/` — Automated pytest suite (`test_ablation_performance.py`, `test_cdc.py`, `test_fec.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_shard_chain.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
 
 ---
 
