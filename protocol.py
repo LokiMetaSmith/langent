@@ -47,6 +47,25 @@ HEADER_SIZE = HEADER_STRUCT.size + CRC_STRUCT.size  # 18 bytes
 COMPACT_HEADER_STRUCT = struct.Struct(">B B")
 COMPACT_HEADER_SIZE = COMPACT_HEADER_STRUCT.size  # 2 bytes
 
+# Sharded hash-chain compact header format (7 bytes for 8-bit tags, 9 bytes for 16-bit tags):
+# Byte 0:     Legacy/base flags (all 8 FLAG_* bits preserved intact)
+# Byte 1:     Sharded Ctrl [Ver(2) | DType(1) | CtxMode(2) | FECTier(2) | TagW(1)]
+# Bytes 2..3: ShardID(12) | EpochNib(4) (big-endian uint16)
+# Byte 4:     DecodedLen (uint8, 0..255 uncompressed bytes)
+# Bytes 5..6 (TagW=0) or 5..8 (TagW=1): prev_tail + curr_tail
+SHARDED_HEADER_BASE_STRUCT = struct.Struct(">B B H B")
+SHARDED_TAGS_8_STRUCT = struct.Struct(">B B")
+SHARDED_TAGS_16_STRUCT = struct.Struct(">H H")
+SHARDED_VERSION = 0
+DTYPE_DELTA = 0
+DTYPE_SYNC_ANCHOR = 1
+CTX_MODE_UNIVERSAL_BASE = 0
+CTX_MODE_SHARD_CACHED = 1
+CTX_MODE_SCHEMA_PRIMED = 2
+CTX_MODE_SNAPSHOT_ANCHOR = 3
+FEC_TIER_TO_NSYM = {0: 0, 1: 2, 2: 4, 3: 8}
+NSYM_TO_FEC_TIER = {0: 0, 2: 1, 4: 2, 8: 3}
+
 FLAG_LAST_PACKET = 0x01
 FLAG_TOKEN_STREAM = 0x02      # Payload is encoded as variable-length subword/BPE tokens
 FLAG_ARITHMETIC_CODED = 0x04
@@ -732,6 +751,16 @@ class Packet:
         compact_header: bool = False,
         is_stream_fragment: bool = False,
         context_carryover: bool = False,
+        shard_chain: bool = False,
+        shard_id: Optional[int] = None,
+        epoch_nib: int = 0,
+        dtype: int = DTYPE_DELTA,
+        ctx_mode: int = CTX_MODE_UNIVERSAL_BASE,
+        fec_tier: int = 0,
+        tag_bits: int = 16,
+        prev_tail: int = 0,
+        curr_tail: int = 0,
+        sharded_version: int = SHARDED_VERSION,
     ):
         """
         `is_arithmetic_coded` marks the payload as entropy-coded by a shared predictor.
@@ -739,6 +768,7 @@ class Packet:
         `is_token_stream` marks variable-length subword BPE token coding.
         `compact_header` emits the 2-byte LoRaWAN header (`[flags, seq_num & 0xFF]`).
         `is_stream_fragment` indicates a single entropy-coded stream split across packets.
+        `shard_chain` enables the 7-byte/9-byte sharded hash-chain header.
         """
         self.seq_num = seq_num
         self.payload = payload
@@ -751,6 +781,16 @@ class Packet:
         self.compact_header = compact_header
         self.is_stream_fragment = is_stream_fragment
         self.context_carryover = context_carryover
+        self.shard_chain = shard_chain
+        self.shard_id = 0 if shard_id is None else shard_id
+        self.epoch_nib = epoch_nib
+        self.dtype = dtype
+        self.ctx_mode = ctx_mode
+        self.fec_tier = fec_tier
+        self.tag_bits = tag_bits
+        self.prev_tail = prev_tail
+        self.curr_tail = curr_tail
+        self.sharded_version = sharded_version
 
     @property
     def flags(self) -> int:
@@ -780,8 +820,55 @@ class Packet:
             return None
         return CODER_RANS if self.is_rans else CODER_ARITHMETIC
 
-    def serialize(self, compact: Optional[bool] = None) -> bytes:
-        """Serialize packet into binary frame (2-byte compact LoRaWAN or 18-byte standalone)."""
+    def serialize(
+        self,
+        compact: Optional[bool] = None,
+        shard_chain: Optional[bool] = None,
+        max_packet_size: Optional[int] = None,
+        fec_nsym: int = 0,
+    ) -> bytes:
+        """Serialize packet into binary frame (sharded-chain, 2-byte compact LoRaWAN, or 18-byte standalone)."""
+        use_shard = self.shard_chain if shard_chain is None else shard_chain
+        if use_shard:
+            if not (0 <= self.shard_id <= 4095):
+                raise ValueError(f"shard_id must be in 0..4095, got {self.shard_id}")
+            if not (0 <= self.epoch_nib <= 15):
+                raise ValueError(f"epoch_nib must be in 0..15, got {self.epoch_nib}")
+            if not (0 <= self.decoded_length <= 255):
+                raise ValueError(
+                    f"Sharded frame decoded_length must fit in uint8 (0..255), got {self.decoded_length}"
+                )
+            if self.tag_bits not in (8, 16):
+                raise ValueError(f"tag_bits must be 8 or 16, got {self.tag_bits}")
+            tag_w = 1 if self.tag_bits == 16 else 0
+            tag_mask = (1 << self.tag_bits) - 1
+            flags = self.flags | FLAG_COMPACT_HEADER
+            sharded_ctrl = (
+                ((self.sharded_version & 0x03) << 6)
+                | ((self.dtype & 0x01) << 5)
+                | ((self.ctx_mode & 0x03) << 3)
+                | ((self.fec_tier & 0x03) << 1)
+                | tag_w
+            )
+            shard_epoch = ((self.shard_id & 0x0FFF) << 4) | (self.epoch_nib & 0x0F)
+            base = SHARDED_HEADER_BASE_STRUCT.pack(
+                flags,
+                sharded_ctrl,
+                shard_epoch,
+                self.decoded_length,
+            )
+            tag_struct = SHARDED_TAGS_16_STRUCT if tag_w else SHARDED_TAGS_8_STRUCT
+            tags = tag_struct.pack(self.prev_tail & tag_mask, self.curr_tail & tag_mask)
+            frame = base + tags + self.payload
+            if max_packet_size is not None:
+                max_pre_fec = _max_frame_bytes_for_fec(max_packet_size, fec_nsym)
+                if len(frame) > max_pre_fec:
+                    raise ValueError(
+                        f"Sharded frame size {len(frame)} B exceeds pre-FEC MTU budget {max_pre_fec} B "
+                        f"(max_packet_size={max_packet_size}, fec_nsym={fec_nsym})"
+                    )
+            return frame
+
         use_compact = self.compact_header if compact is None else compact
         if use_compact:
             flags = self.flags | FLAG_COMPACT_HEADER
@@ -805,11 +892,60 @@ class Packet:
         data: bytes,
         compact: bool = False,
         decoded_length: Optional[int] = None,
+        shard_chain: bool = False,
     ) -> "Packet":
         """
         Deserialize and validate packet frame.
-        When `compact=True`, parses the 2-byte LoRaWAN header (`[flags, seq_low]`).
+        When `shard_chain=True`, parses the 7-byte (8-bit tags) or 9-byte (16-bit tags) sharded header.
+        When `compact=True` and `shard_chain=False`, parses the 2-byte LoRaWAN header (`[flags, seq_low]`).
         """
+        if shard_chain:
+            if len(data) < SHARDED_HEADER_BASE_STRUCT.size + SHARDED_TAGS_8_STRUCT.size:
+                raise ValueError(f"Sharded packet too short ({len(data)} bytes)")
+            flags, sharded_ctrl, shard_epoch, hdr_decoded_len = SHARDED_HEADER_BASE_STRUCT.unpack_from(
+                data, 0
+            )
+            sharded_version = (sharded_ctrl >> 6) & 0x03
+            if sharded_version != SHARDED_VERSION:
+                raise ValueError(f"Unsupported sharded protocol version: {sharded_version}")
+            dtype = (sharded_ctrl >> 5) & 0x01
+            ctx_mode = (sharded_ctrl >> 3) & 0x03
+            fec_tier = (sharded_ctrl >> 1) & 0x03
+            tag_w = sharded_ctrl & 0x01
+            tag_bits = 16 if tag_w else 8
+            tag_struct = SHARDED_TAGS_16_STRUCT if tag_w else SHARDED_TAGS_8_STRUCT
+            hdr_len = SHARDED_HEADER_BASE_STRUCT.size + tag_struct.size
+            if len(data) < hdr_len:
+                raise ValueError(f"Sharded packet too short for {tag_bits}-bit tags ({len(data)} < {hdr_len})")
+            prev_tail, curr_tail = tag_struct.unpack_from(data, SHARDED_HEADER_BASE_STRUCT.size)
+            shard_id = (shard_epoch >> 4) & 0x0FFF
+            epoch_nib = shard_epoch & 0x0F
+            payload = data[hdr_len:]
+            resolved_len = hdr_decoded_len if decoded_length is None else decoded_length
+            return cls(
+                seq_num=epoch_nib,
+                payload=payload,
+                decoded_length=resolved_len,
+                is_last=bool(flags & FLAG_LAST_PACKET),
+                is_token_stream=bool(flags & FLAG_TOKEN_STREAM),
+                is_arithmetic_coded=bool(flags & FLAG_ARITHMETIC_CODED),
+                state_reset=bool(flags & FLAG_STATE_RESET),
+                is_rans=bool(flags & FLAG_RANS_CODED),
+                compact_header=True,
+                is_stream_fragment=bool(flags & FLAG_STREAM_FRAGMENT),
+                context_carryover=bool(flags & FLAG_CONTEXT_CARRYOVER),
+                shard_chain=True,
+                shard_id=shard_id,
+                epoch_nib=epoch_nib,
+                dtype=dtype,
+                ctx_mode=ctx_mode,
+                fec_tier=fec_tier,
+                tag_bits=tag_bits,
+                prev_tail=prev_tail,
+                curr_tail=curr_tail,
+                sharded_version=sharded_version,
+            )
+
         if compact:
             if len(data) < COMPACT_HEADER_SIZE:
                 raise ValueError(

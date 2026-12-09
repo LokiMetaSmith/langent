@@ -58,6 +58,7 @@ from simulation import (
     profile_lorawan_transmission,
     run_predictive_simulation,
     run_simulation,
+    simulate_shard_chain,
 )
 from xor_stream import run_predictive_residual_simulation, run_xor_simulation
 
@@ -264,6 +265,47 @@ def _add_framing_args(parser: argparse.ArgumentParser) -> None:
         "--compact-lorawan",
         action="store_true",
         help="Use 2-byte compact LoRaWAN header ([flags, seq]) and compress before MTU fragmentation",
+    )
+    parser.add_argument(
+        "--shard-chain",
+        action="store_true",
+        help="Enable per-shard hash-chain framing and ShardSyncManager",
+    )
+    parser.add_argument(
+        "--shard-id",
+        type=int,
+        default=None,
+        help="Target shard ID (0..4095) when --shard-chain is enabled",
+    )
+    parser.add_argument(
+        "--shard-count",
+        type=int,
+        default=1,
+        help="Partition synthetic/telemetry records across K shards (1..4096, default: 1)",
+    )
+    parser.add_argument(
+        "--chain-tag-bits",
+        type=int,
+        choices=[8, 16],
+        default=16,
+        help="Chain digest width in bits (default: 16)",
+    )
+    parser.add_argument(
+        "--anchor-interval",
+        type=int,
+        default=16,
+        help="Emit a DType == 1 Sync Anchor every N updates per shard (0 disables periodic anchors, default: 16)",
+    )
+    parser.add_argument(
+        "--reorder-window",
+        type=int,
+        default=4,
+        help="Max out-of-order frames buffered per shard while waiting for a missing parent link (default: 4)",
+    )
+    parser.add_argument(
+        "--universal-base-only",
+        action="store_true",
+        help="Force CtxMode = UNIVERSAL_BASE (00) so receivers without shard context can decode",
     )
 
 
@@ -1015,6 +1057,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             token_stream=use_tokens,
             llm_system_prompt=llm_system_prompt,
         )
+
+        if getattr(args, "shard_chain", False):
+            sc_metrics = simulate_shard_chain(
+                shard_id=args.shard_id,
+                shard_count=args.shard_count,
+                tag_bits=args.chain_tag_bits,
+                anchor_interval=args.anchor_interval,
+                reorder_window=args.reorder_window,
+                fec_nsym=args.fec_nsym,
+                max_packet_size=args.max_packet_size,
+                drop_rate=args.drop_rate,
+                corruption_rate=args.corruption_rate,
+                universal_base_only=args.universal_base_only,
+                seed=args.seed,
+                base_model=enc_model,
+            )
+            print("=== Sharded Hash-Chain Channel Simulation Report ===")
+            for k, v in sc_metrics.items():
+                print(f"  {k}: {v}")
+            return 0
 
         metrics = simulate_packet_transfer(
             payload,

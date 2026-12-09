@@ -123,9 +123,52 @@ Because encoder and decoder must compute **bit-exact identical CDFs**, model foo
 
 ---
 
-## 5. Repository Structure
+## 5. Why Compute + Communication Matter Together (Sharded Hash Chains & Stateless Edge Compute)
 
-- `protocol.py` — Core framing (18-byte standalone and 2-byte compact LoRaWAN headers), interval/rANS coding, subword token stream support (`FLAG_TOKEN_STREAM`), and encoder-decoder state synchronization.
+In constrained sub-GHz wireless networks (e.g., LoRaWAN US915 DR1 with a `53 B` `FRMPayload` ceiling and `400 ms` FCC dwell-time limit), treating **communication** as dumb byte transport and **compute** as a separate cloud-side step breaks down:
+- **Raw telemetry saturates spectrum and batteries:** Sending periodic JSON/sensor readings (`70–75 B` each) regardless of whether anything changed wastes Time-on-Air, violates `53 B` DR1 MTUs, and forces multi-packet fragmentation.
+- **Narrow rolling counters fail at scale:** Plain 8-bit or 16-bit sequence numbers wrap ambiguously over multi-billion-packet lifetimes and cannot prove causal state lineage across lossy multi-hop links.
+
+Langent unifies **predictive coding (`rANS` + `state_reset=True`)**, **verifiable state lineage (per-shard truncated BLAKE2b hash chains)**, **Reed-Solomon FEC (`fec.py`)**, and **stateless single-op compute (`shard_sync.py`)** inside a single `<= 53 B` frame:
+
+### A. Four Architectural Gains of Joint Compute + Communication
+1. **Silence Means "Prediction Matched" (`OpKind = 0x02` `MAP_FILTER` & `SUPPRESS_NOOP`):** Nodes evaluate predicates or model residuals locally against a shared `DType == 1` Sync-Anchor query. Nominal/unchanged readings are suppressed at **0 bytes on air**; only high-surprise anomalies consume airtime.
+2. **In-Network Reduction (`OpKind = 0x03` `PARTIAL_REDUCE`):** Intermediate relays (e.g., an elevated weather station or gateway) fold bursts of readings into associative partial aggregates (`SUM`, `MIN`, `MAX`, `COUNT`) before uplink instead of forwarding packet storms.
+3. **Spatial Locality & Rent's Rule (`OpKind = 0x01` `CA_EDGE_UPDATE` + `TTL`):** Hop-bounded `TTL` (`0..15`) and explicit `OutShard` targets keep 2D cellular-automata / stencil updates confined to 1-hop RF neighborhoods without central routing tables.
+4. **Billion-Packet Lineage & Lossy Recovery:** Each transition carries `(prev_tail, curr_tail)` (`BLAKE2b(prev_tail_be || shard_id_be16 || canonical_bytes)`), a `(epoch_nib, prev_tail, curr_tail)` replay guard, and single-packet `DType == 1` Sync Anchors carrying full `epoch_64` (`8 B` BE) so nodes recover cleanly across `> 2^32` transitions and arbitrary packet drops.
+
+### B. Sharded Wire Layout (`7 B` or `9 B` Header) & Compute Payload
+```text
++---------------+---------------+---------------+---------------+---------------+---------------+---------------+
+| Byte 0        | Byte 1        | Bytes 2..3    | Byte 4        | Bytes 5..6/8  | Payload       | Tail (Opt)    |
+| Legacy Flags  | Sharded Ctrl  | ShardID(12)   | DecodedLen    | prev_tail +   | rANS-encoded  | RS FEC parity |
+| (all 8 FLAG_* | Ver(2) DType  | EpochNib(4)   | (uint8,       | curr_tail     | delta/anchor/ | (nsym bytes   |
+| preserved)    | CtxMode(2)    |               |  0..255 B)    | (2x8b=2B or   | compute rec   | via fec.py)   |
+|               | FECTier(2)    |               |               |  2x16b=4B)    | (state_reset) |               |
+|               | TagW(1)       |               |               |               |               |               |
++---------------+---------------+---------------+---------------+---------------+---------------+---------------+
+```
+Inside the `rANS` payload (`state_reset=True`), stateless compute instructions use a canonical big-endian layout: `OpKind (1 B) | EmitCtrl_TTL (1 B) | OutShard (2 B) | Param + Operands`.
+
+### C. Measured Efficiency vs. Straight LoRaWAN (20-Sample Drone Sweep, US915 DR1)
+Simulating a 20-sample UAV micro-climate sweep (`18` nominal readings + `2` wind-gust anomalies `> 18.0 m/s`) with `profile_lorawan_transmission(..., region="US915", dr=1)` in `simulation.py`:
+
+| Metric | Straight LoRaWAN (Raw JSON) | Langent (`Anchor + 2 Sparse Hits + RS FEC`) | Reduction |
+| :--- | :--- | :--- | :--- |
+| **Packets Sent** | `20` | `3` (`1` Anchor + `2` Hits; `18` suppressed) | **85.0%** |
+| **Total Wire Bytes (`FRMPayload`)** | `1,438 B` (`avg 71.9 B`, `max 73 B`) | `95 B` (`avg 31.7 B`, `max 35 B`) | **93.4%** |
+| **DR1 `53 B` MTU Compliant?** | **No** (`mtu_exceeded=True`) | **Yes** (`mtu_exceeded=False`) | — |
+| **Total Time-on-Air (ToA)** | `9,707.52 ms` | `883.712 ms` | **90.9%** |
+| **Total TX Energy (SX1262)** | `3,555.86 mJ` | `323.70 mJ` | **90.9%** |
+
+*Trade-off:* On a single isolated frame with no suppression, aggregation, or shared prior, Langent's `7–9 B` sharded header + `4 B` RS FEC adds framing overhead vs. raw LoRaWAN (`0 B` app header); across multi-sample sweeps, predictive compression + sparse suppression + in-network reduce yield order-of-magnitude airtime and energy savings alongside 2-byte RF error repair and cryptographic state lineage.
+
+---
+
+## 6. Repository Structure
+
+- `protocol.py` — Core framing (18-byte standalone, 2-byte compact LoRaWAN, and 7/9-byte sharded hash-chain headers), interval/rANS coding, subword token stream support (`FLAG_TOKEN_STREAM`), and encoder-decoder state synchronization.
+- `shard_sync.py` — Per-shard truncated BLAKE2b hash-chain state machine (`ShardSyncEncoder`, `ShardSyncManager`), `epoch_64` Sync-Anchor recovery, reorder buffer, replay guard, and stateless compute evaluator (`OpKind=0x01/0x02/0x03`).
 - `fec.py` — Systematic GF(256) Reed-Solomon forward error correction (`fec_encode_frame` / `fec_decode_frame`) with MTU parity budgeting.
 - `cdc.py` — Content-defined chunking for independent block framing and packet-loss isolation.
 - `llm_predictor.py` — Deterministic network-port LLM adapter (`LLMPredictiveModel` and `LLMTokenPredictiveModel`) converting next-token logprobs into fixed-point integer CDFs.
@@ -133,11 +176,11 @@ Because encoder and decoder must compute **bit-exact identical CDFs**, model foo
 - `simulation.py` — End-to-end simulation harness measuring bits-per-byte compression, compute latency, and total system footprint (compressed payload + model size).
 - `bench_lorawan_dr1.py` — Standalone benchmark verifying single-packet 53-byte LoRaWAN US915 DR1 delivery and round-trip reconstruction.
 - `test_file_similarity.py` — CLI toolkit for structural overlap, lossy channel simulation, and Hutter amortization benchmarks.
-- `tests/` — Automated pytest suite (`test_cdc.py`, `test_fec.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
+- `tests/` — Automated pytest suite (`test_cdc.py`, `test_fec.py`, `test_llm_predictor.py`, `test_protocol.py`, `test_shard_chain.py`, `test_similarity.py`, `test_simulation.py`, `test_xor_stream.py`).
 
 ---
 
-## 6. Quickstart CLI Usage
+## 7. Quickstart CLI Usage
 
 Run the automated test suite:
 
@@ -169,6 +212,15 @@ python3 test_file_similarity.py channel -t telemetry.json --model llm --token-st
   --llm-system-prompt '{"node":"strat-00","seq":1000,"alt_m":24100.0,"status":"NOMINAL"}'
 ```
 
+### Sharded Hash-Chain & Stateless Compute Simulation (`channel --shard-chain`)
+Simulate multi-shard hash-chained synchronization, `DType == 1` Sync-Anchor recovery, and RS FEC (`--fec-nsym 4`) within the 53-byte LoRaWAN US915 DR1 MTU:
+
+```bash
+python3 test_file_similarity.py channel -t README.md --shard-chain --shard-count 2 \
+  --chain-tag-bits 16 --anchor-interval 8 --reorder-window 4 \
+  --fec-nsym 4 --max-packet-size 53 --drop-rate 0.1 --corruption-rate 0.1
+```
+
 ### Hutter Total-Cost Amortization (`amortize`)
 Measure total system cost ($\text{Model Footprint} + \text{Cumulative Wire Bytes}$) and break-even packet counts across repeated 256-byte telemetry frames at a 53-byte LoRaWAN DR1 MTU:
 
@@ -180,7 +232,7 @@ python3 test_file_similarity.py amortize --telemetry-frames --repeats 60 --min-c
 
 ---
 
-## 7. Evaluation Metrics
+## 8. Evaluation Metrics
 
 To rigorously test the revised **time-for-bandwidth** hypothesis, benchmarks in `simulation.py` track:
 

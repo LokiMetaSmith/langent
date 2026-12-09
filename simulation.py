@@ -1132,6 +1132,116 @@ def profile_lorawan_transmission(
 
 
                 
+def simulate_shard_chain(
+    num_frames: int = 32,
+    shard_id: Optional[int] = None,
+    shard_count: int = 1,
+    tag_bits: int = 16,
+    anchor_interval: int = 16,
+    reorder_window: int = 4,
+    fec_nsym: int = 4,
+    max_packet_size: int = 53,
+    drop_rate: float = 0.0,
+    corruption_rate: float = 0.0,
+    universal_base_only: bool = False,
+    seed: int = 42,
+    base_model: Optional[Union[PredictiveModel, TokenPredictiveModel]] = None,
+    shard_models: Optional[Dict[int, Union[PredictiveModel, TokenPredictiveModel]]] = None,
+) -> Dict[str, object]:
+    """
+    Simulate per-shard hash-chained state synchronization over a lossy wireless
+    channel (e.g., LoRaWAN US915 DR1 53 B MTU) and report outcome counts, wire
+    frame sizes, gap recovery latency, and Hutter total system cost.
+    """
+    from shard_sync import ShardSyncEncoder, ShardSyncManager, canonical_serialize
+
+    if shard_count < 1 or shard_count > 4096:
+        raise ValueError(f"shard_count must be in 1..4096, got {shard_count}")
+
+    rng = random.Random(seed)
+    encoder = ShardSyncEncoder(
+        tag_bits=tag_bits,
+        fec_nsym=fec_nsym,
+        max_packet_size=max_packet_size,
+        base_model=base_model,
+        shard_models=shard_models,
+        universal_base_only=universal_base_only,
+    )
+    manager = ShardSyncManager(
+        fec_nsym=fec_nsym,
+        reorder_window=reorder_window,
+        base_model=base_model,
+        shard_models=shard_models,
+    )
+
+    wire_frames: List[bytes] = []
+    total_raw_bytes = 0
+    shard_updates: Dict[int, int] = {}
+
+    for idx in range(num_frames):
+        sid = shard_id if shard_id is not None else (idx % shard_count)
+        count = shard_updates.get(sid, 0)
+        is_anchor = count == 0 or (anchor_interval > 0 and count % anchor_interval == 0)
+        rec = {"s": sid, "i": idx, "v": 100 + (idx % 10)}
+        if is_anchor:
+            frame, _ = encoder.encode_anchor(sid, rec)
+        else:
+            frame, _ = encoder.encode_delta(sid, rec)
+        shard_updates[sid] = count + 1
+        assert len(frame) <= max_packet_size, (
+            f"Frame {idx} size {len(frame)} B exceeded max_packet_size {max_packet_size} B"
+        )
+        wire_frames.append(frame)
+        total_raw_bytes += len(canonical_serialize(rec))
+
+    for frame in wire_frames:
+        if rng.random() < drop_rate:
+            continue
+        rx_frame = bytearray(frame)
+        if rng.random() < corruption_rate and len(rx_frame) > 0:
+            pos = rng.randrange(len(rx_frame))
+            rx_frame[pos] ^= 0xFF
+        manager.receive_frame(bytes(rx_frame))
+
+    sizes = [len(f) for f in wire_frames]
+    latencies = manager.stats.recovery_latencies
+    base_bytes = (
+        base_model.model_footprint_bytes()
+        if base_model is not None and hasattr(base_model, "model_footprint_bytes")
+        else 0
+    )
+    shard_cache_bytes = sum(
+        m.model_footprint_bytes() if hasattr(m, "model_footprint_bytes") else 0
+        for m in (shard_models or {}).values()
+    )
+    cum_wire = sum(sizes)
+    total_cost = base_bytes + shard_cache_bytes + cum_wire
+    amortized_bpb = (total_cost * 8.0 / total_raw_bytes) if total_raw_bytes > 0 else 0.0
+
+    return {
+        "frames_sent": len(wire_frames),
+        "max_packet_size": max_packet_size,
+        "wire_bytes_per_frame": {
+            "min": min(sizes) if sizes else 0,
+            "avg": round(sum(sizes) / len(sizes), 2) if sizes else 0.0,
+            "max": max(sizes) if sizes else 0,
+        },
+        "outcomes": manager.stats.outcome_counts(),
+        "recovery_latency": {
+            "mean": round(sum(latencies) / len(latencies), 2) if latencies else 0.0,
+            "max": max(latencies) if latencies else 0,
+        },
+        "hutter_cost": {
+            "base_model_bytes": base_bytes,
+            "shard_cache_bytes": shard_cache_bytes,
+            "cumulative_wire_bytes": cum_wire,
+            "total_system_cost_bytes": total_cost,
+            "total_raw_bytes": total_raw_bytes,
+            "amortized_bits_per_byte": round(amortized_bpb, 4),
+        },
+    }
+
+
 if __name__ == "__main__":
     # Quick empirical demonstration contrasting structured text vs. uniform random noise
     structured_sample = (
